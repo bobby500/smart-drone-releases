@@ -17,7 +17,7 @@
 # Config: C:\SmartDroneWorker\config.json (written by install-worker.ps1).
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '2026-11-02.107'  # logged at startup — proves which script revision is running
+$ScriptVersion = '2026-11-23.108'  # logged at startup — proves which script revision is running
 $ConfigDir = 'C:\SmartDroneWorker'
 $Config = Get-Content (Join-Path $ConfigDir 'config.json') -Raw | ConvertFrom-Json
 $LogFile = Join-Path $ConfigDir 'worker.log'
@@ -2008,9 +2008,44 @@ function Set-GpuRepairAttempts($Key, $Count) {
     } catch { Log "Could not record the GPU repair attempt: $($_.Exception.Message)" }
 }
 
+# One step of the driver repair (the download, or the installer) run as a child process while
+# this thread writes a 'gpu-check' heartbeat every 30 seconds carrying the step as its phase, so
+# the app and the licence server see a repair in progress rather than a silent machine. Returns
+# the step's exit code, or 124 when it ran past $MaxMinutes and was killed.
+#
+# System.Diagnostics.Process rather than Start-Process -PassThru: the latter can leave ExitCode
+# empty after WaitForExit (see Invoke-ToolWithBeat). Output is not redirected, so no pipe can
+# fill and block the child.
+function Invoke-GpuRepairStep($Phase, $Exe, $ToolArgs, $MaxMinutes) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Exe
+    $psi.Arguments = (($ToolArgs | ForEach-Object {
+        $a = [string]$_
+        if ($a -match '\s') { '"' + ($a -replace '"', '\"') + '"' } else { $a }
+    }) -join ' ')
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $t0 = Get-Date
+    Write-Heartbeat 'gpu-check' $null $script:WorkerStartedAt $Phase -Force
+    while (-not $p.WaitForExit(30000)) {
+        Write-Heartbeat 'gpu-check' $null $script:WorkerStartedAt $Phase -Force
+        if (((Get-Date) - $t0).TotalMinutes -ge $MaxMinutes) {
+            try { & taskkill /PID $p.Id /T /F 2>$null | Out-Null } catch { }
+            try { if (-not $p.WaitForExit(15000)) { $p.Kill() } } catch { }
+            return 124
+        }
+    }
+    $p.WaitForExit()
+    return $p.ExitCode
+}
+
 # Install AWS's current NVIDIA driver package. One driver covers T4, A10G and L4, so a machine
 # that repairs itself once can be moved between families afterwards without breaking again.
 # Returns $true when an installer actually ran, meaning the caller should reboot.
+#
+# Bounded and beating throughout: the download gets 10 minutes in all (both tries together) and
+# the installer 20, and Invoke-GpuRepairStep keeps the heartbeat fresh while each runs.
 function Repair-GpuDriver($Reason) {
     $type = Get-InstanceType
     $key = "$type"
@@ -2031,12 +2066,19 @@ function Repair-GpuDriver($Reason) {
         if (Test-Path $dir) { Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
         # The bucket is public, so the unsigned read works even where this box's own IAM identity
-        # is scoped to the smartdrone buckets alone; the signed call is the fallback.
-        $rc = Invoke-AwsQuiet s3 cp --recursive s3://ec2-windows-nvidia-drivers/latest/ $dir --region us-east-1 --no-sign-request
-        if ($rc -ne 0) {
+        # is scoped to the smartdrone buckets alone; the signed call is the fallback, inside what
+        # is left of the same 10 minutes.
+        $aws = 'aws'
+        try { $found = Get-Command aws -ErrorAction Stop; if ($found.Source) { $aws = $found.Source } } catch { }
+        $from = @('s3', 'cp', '--recursive', 's3://ec2-windows-nvidia-drivers/latest/', $dir, '--region', 'us-east-1', '--no-progress', '--only-show-errors')
+        $dlStart = Get-Date
+        $rc = Invoke-GpuRepairStep 'downloading' $aws ($from + '--no-sign-request') 10
+        $left = 10 - ((Get-Date) - $dlStart).TotalMinutes
+        if ($rc -ne 0 -and $rc -ne 124 -and $left -ge 1) {
             Log 'Unsigned driver download refused - retrying with this machine''s own credentials.'
-            $rc = Invoke-AwsQuiet s3 cp --recursive s3://ec2-windows-nvidia-drivers/latest/ $dir --region us-east-1
+            $rc = Invoke-GpuRepairStep 'downloading' $aws $from $left
         }
+        if ($rc -eq 124) { Log 'The NVIDIA driver download did not finish within 10 minutes - abandoning it.'; return $false }
         if ($rc -ne 0) { Log "Could not download the NVIDIA driver (aws exit $rc)."; return $false }
         # The driver package is by far the biggest file in there; the rest is readmes.
         $exe = Get-ChildItem $dir -Recurse -Filter *.exe -ErrorAction SilentlyContinue |
@@ -2045,13 +2087,12 @@ function Repair-GpuDriver($Reason) {
         Log "Running $($exe.Name) silently ($([int]($exe.Length / 1MB)) MB) - this takes a few minutes."
         # -clean matters on a family switch: it removes the settings of the driver that was
         # installed for the OTHER card, which is what stops the new one binding.
-        $proc = Start-Process -FilePath $exe.FullName -ArgumentList '-s', '-noreboot', '-clean' -PassThru
-        if (-not $proc.WaitForExit(20 * 60 * 1000)) {
+        $code = Invoke-GpuRepairStep 'installing' $exe.FullName @('-s', '-noreboot', '-clean') 20
+        if ($code -eq 124) {
             Log 'The NVIDIA installer did not finish within 20 minutes - abandoning it.'
-            try { $proc | Stop-Process -Force } catch { }
             return $false
         }
-        Log "NVIDIA installer finished (exit $($proc.ExitCode))."
+        Log "NVIDIA installer finished (exit $code)."
         return $true
     } catch {
         Log "GPU driver repair failed: $($_.Exception.Message)"
@@ -2078,6 +2119,9 @@ function Confirm-GpuOrRepair([switch]$AllowReboot) {
     if (Repair-GpuDriver $state.reason) {
         Log 'Rebooting to bring the new NVIDIA driver up. The worker restarts with the machine.'
         Save-InstanceEvent 'shutdown' ([ordered]@{ why = 'reboot after installing the NVIDIA driver'; idleMinutes = 0; jobsRun = [int]$script:JobsRun })
+        # The last beat before Windows goes down says when this machine expects to be back, so a
+        # reboot reads as part of the repair, not as a dead worker.
+        Write-Heartbeat 'gpu-check' $null $script:WorkerStartedAt 'rebooting' ((Get-Date).ToUniversalTime().AddMinutes(10)) -Force
         try { Restart-Computer -Force } catch { Log "Reboot refused: $($_.Exception.Message)" }
         Start-Sleep -Seconds 120   # hold the loop while Windows goes down
     }
@@ -3910,9 +3954,12 @@ function Invoke-AwsQuietOut {
 #
 # telemetry/instance/<instanceId>/alive.json is this machine's heartbeat, overwritten about once a
 # minute and straight away whenever the state changes:
-#   { at, state, jobId, idleSince, scriptVersion, instanceType, autoShutdown,
+#   { at, state, jobId, idleSince, phase, expectBackBy, scriptVersion, instanceType, autoShutdown,
 #     settings: { idle, quiet, rdp, fresh } }
-# state is 'idle' | 'job' | 'holding-upload' | 'holding-rdp' | 'gpu-check'. The licence server
+# state is 'idle' | 'job' | 'holding-upload' | 'holding-rdp' | 'gpu-check'. During a GPU driver
+# repair the 'gpu-check' beat is written every 30 seconds with phase 'downloading' or 'installing',
+# and once more with phase 'rebooting' and expectBackBy (when the machine expects to be back up)
+# just before the reboot; -Force skips the once-a-minute throttle for those. The licence server
 # (proxy/reaper.js) reads it: a fresh 'job' heartbeat is never touched; an idle machine well past its
 # own idle setting, or one whose heartbeat has stopped, is asked to stop and then stopped.
 #
@@ -3936,19 +3983,23 @@ $script:WorkerStartedAt = Get-Date
 $script:BootedAtUtc = $script:WorkerStartedAt.ToUniversalTime()
 try { $script:BootedAtUtc = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime.ToUniversalTime() } catch { }
 
-function Write-Heartbeat($State, $JobId = $null, $IdleSince = $null) {
+function Write-Heartbeat($State, $JobId = $null, $IdleSince = $null, $Phase = $null, $ExpectBackBy = $null, [switch]$Force) {
     try {
         $now = Get-Date
-        if ($State -eq $script:HeartbeatState -and ($now - $script:HeartbeatAt).TotalSeconds -lt 60) { return }
+        if (-not $Force -and $State -eq $script:HeartbeatState -and ($now - $script:HeartbeatAt).TotalSeconds -lt 60) { return }
         $script:HeartbeatAt = $now
         $script:HeartbeatState = $State
         $since = $null
         if ($IdleSince) { $since = ([datetime]$IdleSince).ToUniversalTime().ToString('o') }
+        $back = $null
+        if ($ExpectBackBy) { $back = ([datetime]$ExpectBackBy).ToUniversalTime().ToString('o') }
         $rec = [ordered]@{
             at            = $now.ToUniversalTime().ToString('o')
             state         = "$State"
             jobId         = $JobId
             idleSince     = $since
+            phase         = $Phase
+            expectBackBy  = $back
             scriptVersion = $ScriptVersion
             instanceType  = Get-InstanceType
             autoShutdown  = [bool]$AutoShutdownOn
@@ -4294,8 +4345,9 @@ Restore-AgentChannel
 # First entry in this boot's timeline for the admin diagnostics feed (see Save-InstanceEvent),
 # with the idle settings this boot runs under.
 Save-InstanceEvent 'boot' ([ordered]@{ idleShutdownMinutes = $IdleShutdownMinutes; rdpGraceMinutes = $RdpGraceMinutes; quietShutdownMinutes = $QuietShutdownMinutes; pendingFreshMinutes = $PendingFreshMinutes })
-# The first heartbeat: the GPU check below can install a driver and reboot, and the licence server
-# gives a machine in 'gpu-check' 20 minutes before it counts it as idle.
+# The first heartbeat: the GPU check below can install a driver and reboot. A repair keeps this
+# 'gpu-check' beat fresh (see Invoke-GpuRepairStep), and the app and the licence server leave a
+# machine with a fresh 'gpu-check' beat alone for up to 30 minutes after it came up.
 Write-Heartbeat 'gpu-check' $null $script:WorkerStartedAt
 # CAN THIS MACHINE RENDER? Asked before the loop can claim a single job, because a box with no
 # usable GPU cannot do the work and the failure is otherwise invisible until RealityScan is
