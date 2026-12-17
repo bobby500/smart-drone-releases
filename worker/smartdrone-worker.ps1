@@ -17,7 +17,7 @@
 # Config: C:\SmartDroneWorker\config.json (written by install-worker.ps1).
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '2026-11-23.108'  # logged at startup — proves which script revision is running
+$ScriptVersion = '2026-12-17.109'  # logged at startup — proves which script revision is running
 $ConfigDir = 'C:\SmartDroneWorker'
 $Config = Get-Content (Join-Path $ConfigDir 'config.json') -Raw | ConvertFrom-Json
 $LogFile = Join-Path $ConfigDir 'worker.log'
@@ -2492,7 +2492,11 @@ function Invoke-RealityScan($JobId, $PhotoDir, $OutDir, $Epsg, $Depth, $Outputs 
                         continue
                     } catch {
                         if ($phase.optional) {
-                            Log "Job ${JobId}: optional step '$($phase.label)' failed after retry - continuing"
+                            # Goes into the job report as a first failure does; the app reads it to say
+                            # why the part is missing.
+                            $retryMsg = "$($_.Exception.Message)"
+                            Log "Job ${JobId}: optional step '$($phase.label)' failed after retry - continuing. $retryMsg"
+                            Add-Report "phase-optional-failed-$($phase.stage)" @{ error = $retryMsg; retried = $true }
                             continue
                         }
                         throw
