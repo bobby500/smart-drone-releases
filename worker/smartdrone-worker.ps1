@@ -17,7 +17,7 @@
 # Config: C:\SmartDroneWorker\config.json (written by install-worker.ps1).
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '2026-12-17.109'  # logged at startup — proves which script revision is running
+$ScriptVersion = '2026-12-17.112'  # logged at startup — proves which script revision is running
 $ConfigDir = 'C:\SmartDroneWorker'
 $Config = Get-Content (Join-Path $ConfigDir 'config.json') -Raw | ConvertFrom-Json
 $LogFile = Join-Path $ConfigDir 'worker.log'
@@ -729,6 +729,285 @@ function Square-ReconstructionRegion($JobId, $Proj) {
     }
 }
 
+# THE CAMERA POSITION ACCURACY in the alignment settings saved from the RealityScan UI
+# (alignment-params.xml, "RTK camera priors 0.03/0.03/0.05 m", mirrored by Sync-SettingsFiles).
+# -align takes no arguments and follows the settings inside RealityScan, so this file is the record
+# of what the box is set up with, not something passed to it.
+#
+# The keys are read from the file, not spelled here: every entry whose key names an accuracy
+# (accuracy, sigma, deviation, precision) of a camera position prior (prior, position, camera, gps,
+# gnss, pose) and ends in its axis letter X, Y or Z. Rotation accuracies are left out. That keeps
+# this on whatever names this RealityScan build saved. Returns an ordered map key -> @{ axis;
+# value }, empty when the file is missing or names no such setting.
+function Get-AlignmentAccuracy {
+    $found = [ordered]@{}
+    $f = Join-Path $ConfigDir 'alignment-params.xml'
+    if (-not (Test-Path $f)) { return $found }
+    try {
+        [xml]$x = Get-Content $f -Raw
+        foreach ($e in @($x.SelectNodes('//entry'))) {
+            $k = "$($e.GetAttribute('key'))"
+            if (-not $k) { continue }
+            if ($k -notmatch '(?i)accura|sigma|deviation|precision') { continue }
+            if ($k -notmatch '(?i)prior|position|camera|gps|gnss|pose') { continue }
+            if ($k -match '(?i)yaw|pitch|roll|rotation|orientation|angle') { continue }
+            if ($k -cmatch '([XYZ])$') { $found[$k] = @{ axis = $Matches[1]; value = "$($e.GetAttribute('value'))" } }
+        }
+    } catch { }
+    return $found
+}
+
+# The -set switches that put the camera position accuracy at 3 cm across (X and Y) and 5 cm up (Z),
+# on the keys the saved alignment settings use (Get-AlignmentAccuracy). Empty when it names none.
+function Get-RtkAccuracyArgs($Accuracy) {
+    $set = @()
+    if ($null -eq $Accuracy) { return $set }
+    foreach ($k in @($Accuracy.Keys)) {
+        $v = if ($Accuracy[$k].axis -eq 'Z') { '0.05' } else { '0.03' }
+        $set += @('-set', "$k=$v")
+    }
+    return $set
+}
+
+# The -set switches that put the same keys back to the values the saved alignment settings hold.
+# Keys whose saved value is not a plain number are left out.
+function Get-SavedAccuracyArgs($Accuracy) {
+    $set = @()
+    if ($null -eq $Accuracy) { return $set }
+    foreach ($k in @($Accuracy.Keys)) {
+        $v = "$($Accuracy[$k].value)".Trim()
+        if ($v -match '^[-+]?[0-9]*\.?[0-9]+([eE][-+]?[0-9]+)?$') { $set += @('-set', "$k=$v") }
+    }
+    return $set
+}
+
+# Did settings take? RealityScan exits the same whether or not a -set key means anything, so the
+# file it saved is searched for each key, as a whole name (never the tail of a longer one) holding a
+# number: the value that was set means it took, another number means it did not, and no such entry -
+# the key absent, or holding no number - means it cannot be told from that file. Only a key found
+# holding a different number makes it 'not taken'.
+# Returns 'took', 'not taken' or 'not confirmed'.
+function Test-SettingsTook($Path, $Wanted) {
+    if (-not ($Path -and (Test-Path $Path))) { return 'not confirmed' }
+    if ((Get-Item $Path).Length -gt 64MB) { return 'not confirmed' }
+    $text = "$(Get-Content $Path -Raw)"
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $float = [Globalization.NumberStyles]::Float
+    $seen = 0; $same = 0
+    foreach ($k in @($Wanted.Keys)) {
+        $m = [regex]::Match($text, '(?<!\w)' + [regex]::Escape($k) +
+            '"?\s*(?:value\s*=\s*|=\s*|>\s*)"?([-+]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?)(?![\w.])')
+        if (-not $m.Success) { continue }
+        $got = 0.0; $want = 0.0
+        if (-not [double]::TryParse($m.Groups[1].Value, $float, $inv, [ref]$got)) { continue }
+        if (-not [double]::TryParse("$($Wanted[$k])", $float, $inv, [ref]$want)) { continue }
+        $seen++
+        if ([Math]::Abs($got - $want) -lt 1e-6) { $same++ }
+    }
+    if ($same -lt $seen) { return 'not taken' }
+    if ($seen -lt $Wanted.Count) { return 'not confirmed' }
+    return 'took'
+}
+
+# WHAT CAMERA POSITION ACCURACY THE ALIGNMENT USED, for the job report ('alignment-accuracy'): the
+# saved alignment settings, the values the aligning phase was given ($script:AlignAccuracySet: 3 cm
+# across and 5 cm up on a flight whose every photo is RTK-fixed, the saved values on any other) and
+# whether they took, read back from the project that phase saved. The log says so whenever they did
+# not take or cannot be confirmed; a project that does not record the keys at all is 'could not be
+# confirmed', never 'did NOT take'. Never fails the job.
+function Save-AlignmentAccuracy($JobId, $Proj) {
+    try {
+        $saved = [ordered]@{}
+        if ($null -ne $script:AlignAccuracy) {
+            foreach ($k in @($script:AlignAccuracy.Keys)) { $saved[$k] = $script:AlignAccuracy[$k].value }
+        }
+        $info = [ordered]@{
+            saved = if ($saved.Count) { $saved } else { 'alignment-params.xml names no camera position accuracy' }
+            everyPhotoRtkFixed = [bool]$script:EveryPhotoRtkFixed
+        }
+        if ($saved.Count) {
+            Log "Job ${JobId}: camera position accuracy in the saved alignment settings: $(($saved.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ', ')"
+        }
+        $wanted = [ordered]@{}
+        $set = @($script:AlignAccuracySet)
+        for ($i = 0; $i + 1 -lt $set.Count; $i += 2) {
+            $kv = "$($set[$i + 1])" -split '=', 2
+            if ($kv.Count -eq 2) { $wanted[$kv[0]] = $kv[1] }
+        }
+        if ($wanted.Count) {
+            $what = if (@($script:RtkAccuracySet).Count) { 'the RTK camera position accuracy (3 cm across, 5 cm up)' } else { 'the saved camera position accuracy' }
+            $verdict = Test-SettingsTook $Proj $wanted
+            $info.set = $wanted
+            $info.took = $verdict
+            if ($verdict -eq 'took') {
+                Log "Job ${JobId}: $what took"
+            } elseif ($verdict -eq 'not taken') {
+                Log "Job ${JobId}: $what did NOT take - the saved project holds other values"
+            } else {
+                Log "Job ${JobId}: $what could not be confirmed - the saved project does not record it"
+            }
+        }
+        Add-Report 'alignment-accuracy' $info
+    } catch {
+        Log "Job ${JobId}: could not report the alignment's camera position accuracy ($($_.Exception.Message))"
+    }
+}
+
+# THE SAVED CAMERA POSITION ACCURACY GOES BACK after an RTK flight's aligning pass, however that pass
+# ended. The pass carries the saved values again just before its -quit, which RealityScan only
+# reaches when it exits by itself; a pass closed once its project was written and it went idle,
+# killed as jammed, or stopped for a cancel or a full disk never runs them, so they are given here in
+# a short pass of their own. Nothing to do after a pass that exited by itself ($script:PhaseExitedClean,
+# set by Invoke-RsPhase) or on a flight that set nothing. Never fails the job.
+function Restore-AlignmentAccuracy($JobId) {
+    if (-not @($script:RtkAccuracySet).Count) { return }
+    if ($script:PhaseExitedClean) { return }
+    $restore = @(Get-SavedAccuracyArgs $script:AlignAccuracy)
+    if (-not $restore.Count) {
+        Log "Job ${JobId}: the aligning pass ended before its own -quit, and the saved alignment settings hold no plain number to put back"
+        return
+    }
+    try {
+        $exe = Find-RealityScan
+        $support = Get-CliSupport $exe
+        $lead = @(@('-headless', '-newScene') | Where-Object { $support.$_ -ne $false })
+        Clear-EpicJam $JobId 'leftovers before putting the alignment settings back' | Out-Null
+        $rc = Invoke-ToolWithBeat $JobId 'aligning' 'Putting the saved alignment settings back...' $exe ($lead + $restore + @('-quit')) 0.95 10 5
+        Log "Job ${JobId}: the aligning pass ended before its own -quit - the saved camera position accuracy was put back in a pass of its own ($($restore -join ' '), exit $rc)"
+        Add-Report 'alignment-accuracy-restored' @{ exitCode = $rc; set = ($restore -join ' ') }
+    } catch {
+        Log "Job ${JobId}: could not put the saved camera position accuracy back ($($_.Exception.Message)) - the next flight's aligning pass sets its own"
+    }
+}
+
+# How many of the photos ($Names, file names) a camera list names. Any export format: the text is
+# split on commas, semicolons, tabs, quotes, line breaks and spaces, each piece reduced to its file
+# name, and a photo counts when its name, with or without the extension, is among them. $null when
+# the list names none of the photos (a format that does not carry names).
+function Count-JoinedPhotos($Text, $Names) {
+    if (-not $Text) { return $null }
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($tok in ($Text -split '[,;\t\r\n"]+')) {
+        $t = $tok.Trim()
+        if (-not $t) { continue }
+        foreach ($piece in @($t) + @($t -split '\s+')) {
+            if (-not $piece) { continue }
+            $leaf = ($piece -split '[\\/]')[-1]
+            [void]$seen.Add($leaf)
+            [void]$seen.Add(($leaf -replace '\.[^.]*$', ''))
+        }
+    }
+    $joined = 0
+    foreach ($n in @($Names)) {
+        if ($seen.Contains("$n") -or $seen.Contains(("$n" -replace '\.[^.]*$', ''))) { $joined++ }
+    }
+    if ($joined -eq 0) { return $null }
+    return $joined
+}
+
+# HOW MANY PHOTOS JOINED THE MAP. -selectMaximalComponent keeps the largest piece of the alignment,
+# and a photo outside it contributes nothing to the model, the ortho or the DSM. The kept piece's
+# camera list is exported (-exportRegistration) in a short pass of its own, so a build that rejects
+# the command costs that pass and never the alignment, and the photos it names are counted against
+# the photos on disk. The count goes in the log and in the job report as 'aligned' { photos,
+# joined, leftOut }; the app's finish notice reads it.
+#
+# The pass is capped at 6 minutes, and ends as soon as the camera list is on disk, non-empty and has
+# not grown for 30 seconds while RealityScan is still open (Invoke-ToolWithBeat -DoneFile), the
+# same written-then-idle rule as the aligning phase. A pass that times out or leaves no usable camera
+# list - no file, an empty one, one that names none of the photos, or a failure on the way - writes
+# registration-export-rejected.txt beside the config, whatever the cause, so it costs one job rather
+# than every job. Like the versioned install markers beside it, the memo names the script version
+# that wrote it: a memo from any other version is cleared and the export tried again, so a later
+# worker gets its own try; deleting the file tries again sooner. worker/test-registration-export.ps1
+# tries the command on the GPU machine. Never fails the job.
+function Measure-AlignedPhotos($JobId, $OutDir, $Proj, $PhotoDir) {
+    $rejected = Join-Path $ConfigDir 'registration-export-rejected.txt'
+    if (Test-Path $rejected) {
+        $memo = "$(Get-Content $rejected -Raw -ErrorAction SilentlyContinue)".Trim()
+        if ($memo -match ('^script ' + [regex]::Escape($ScriptVersion) + ' \|')) {
+            Log "Job ${JobId}: the photos that joined the map were not counted - an earlier job on this script version got no usable camera list ($memo). Delete $rejected to try again."
+            return $null
+        }
+        Remove-Item $rejected -Force -ErrorAction SilentlyContinue
+        Log "Job ${JobId}: the camera-list memo was written by another script version ($memo) - trying -exportRegistration again"
+    }
+    $cams = Join-Path $OutDir 'aligned-cameras.csv'
+    $why = $null
+    $names = @()
+    $joined = $null
+    try {
+        $exe = Find-RealityScan
+        Remove-Item $cams -Force -ErrorAction SilentlyContinue
+        Clear-EpicJam $JobId 'leftovers before counting the aligned photos' | Out-Null
+        $rc = Invoke-ToolWithBeat $JobId 'squaring' 'Counting the photos that joined the map...' $exe `
+            (@('-headless', '-load', $Proj, '-selectMaximalComponent', '-exportRegistration', $cams, '-quit')) 0.8 10 6 $cams
+        $camsItem = Get-Item $cams -ErrorAction SilentlyContinue
+        if ($rc -eq 124) {
+            $why = "the export ran past 6 minutes$(if ($script:LastToolDialog) { " with RealityScan showing: $($script:LastToolDialog)" })"
+        } elseif (-not $camsItem -or $camsItem.Length -eq 0) {
+            $why = "no camera list (exit $rc)"
+        } else {
+            $names = @(Get-ChildItem $PhotoDir -File | ForEach-Object { $_.Name })
+            $joined = Count-JoinedPhotos (Get-Content $cams -Raw) $names
+            if ($null -eq $joined) { $why = "the camera list names none of the $($names.Count) photos" }
+        }
+    } catch {
+        $why = "counting failed ($($_.Exception.Message))"
+    }
+    if ($why) {
+        try { Set-Content -Path $rejected -Value "script $ScriptVersion | $(Get-Date -Format 'yyyy-MM-dd HH:mm') | $why" -Encoding Ascii } catch { }
+        Log "Job ${JobId}: the photos that joined the map were not counted - $why. Later jobs on this script version skip the count; delete $rejected to try again."
+        Add-Report 'aligned-uncounted' @{ why = $why }
+        return $null
+    }
+    $photos = $names.Count
+    $leftOut = $photos - $joined
+    Log "Job ${JobId}: $joined of $photos photos joined the map ($leftOut left out)"
+    Add-Report 'aligned' @{ photos = $photos; joined = $joined; leftOut = $leftOut }
+    return $joined
+}
+
+# The reconstruction region's ground width and height in metres, from this job's region.rsbox in
+# either serialisation (widthHeightDepth as an attribute or as an element), or $null.
+function Get-RegionSize($OutDir) {
+    $box = Join-Path $OutDir 'region.rsbox'
+    if (-not (Test-Path $box)) { return $null }
+    try {
+        $t = Get-Content $box -Raw
+        $rw = 0.0; $rh = 0.0
+        if ($t -match 'widthHeightDepth="([-0-9.eE]+)\s+([-0-9.eE]+)') { $rw = [double]$Matches[1]; $rh = [double]$Matches[2] }
+        elseif ($t -match '<widthHeightDepth>\s*([-0-9.eE]+)\s+([-0-9.eE]+)') { $rw = [double]$Matches[1]; $rh = [double]$Matches[2] }
+        if ($rw -gt 0 -and $rh -gt 0) { return @($rw, $rh) }
+    } catch { }
+    return $null
+}
+
+# WHAT THE PHOTOS CAN RESOLVE over the region, from first principles: photoCount x ~20 Mpx each,
+# /9 for 80/70% overlap, spread over the region. Validated against the two healthy jobs: predicts
+# 1.9 cm where the app's EXIF measured 1.64, and 1.6 cm where it measured 1.46 - within 15%, always
+# on the safe (coarser) side. Metres per pixel; 0 when the photo count or the region is unknown.
+# -Clamped keeps it to 0.8-10 cm, the range it is ever rendered at.
+function Get-PhotoSupportedGsd($RegionW, $RegionH, [switch]$Clamped) {
+    if (-not ($script:JobPhotoCount -gt 0 -and $RegionW -gt 0 -and $RegionH -gt 0)) { return 0.0 }
+    $s = [Math]::Sqrt(([double]$RegionW * [double]$RegionH * 9.0) / ($script:JobPhotoCount * 20e6))
+    if ($Clamped) { $s = [Math]::Max(0.008, [Math]::Min(0.10, $s)) }
+    return $s
+}
+
+# The texture an ortho of the region at $GsdM needs to carry its full detail, and the most one
+# rendering pass may use (see Build-TextureBudget): @{ count; need; cap; resolution }. The ground
+# pixels plus ~35% for UV-island packing waste, as a count of 8192 px textures, never fewer than 4;
+# the cap is config.json's maxTexSheets, else 256.
+function Get-TextureSheets($RegionW, $RegionH, $GsdM) {
+    $res = 8192
+    $need = ([double]$RegionW / $GsdM) * ([double]$RegionH / $GsdM) * 1.35 / ($res * $res)
+    $count = [int][Math]::Ceiling($need)
+    if ($count -lt 4) { $count = 4 }
+    $cap = if ($Config.maxTexSheets) { [int]$Config.maxTexSheets } else { 256 }
+    return @{ count = $count; need = $need; cap = $cap; resolution = $res }
+}
+
 # SIZE THE ORTHO TO WHAT THE PHOTOS ACTUALLY RESOLVE.
 #
 # Measured on a real flight: the ortho came out 26738 x 46675 px at 1.09 cm/px, while the photos
@@ -772,10 +1051,21 @@ function Square-ReconstructionRegion($JobId, $Proj) {
 # (290.9 x 511.1 m and 242.2 x 291.6 m) both produced exactly 26738 x 46675 - which means the
 # default pixel size is whatever falls out of the region, and on the second project that was
 # 0.906 cm across and 0.625 cm down: NON-SQUARE, and 2-3x finer than the photos can support.
-function Build-JobOrtho($JobId, $OutDir, $TargetGsdM) {
+#
+# NO PIXEL SIZE FROM THE APP ($TargetGsdM 0: the flight check could not work one out, most often
+# because the height above the ground was not known) sizes the grid to what the photos support over
+# the region instead (Get-PhotoSupportedGsd). The fixed default grid on a 50 ha block is stretched,
+# non-square pixels and more than twice the megapixels the photos hold.
+#
+# A JOB WITH NO PIXEL SIZE FROM THE APP IS NEVER REFUSED OVER ITS SIZE. When the photo-supported
+# size would trip either refusal - 200,000 px on an ortho side (a long corridor), or more texture
+# sheets than the budget allows on an ortho job ($WithTexture; above roughly 5,700 photos) -
+# RealityScan's default grid is left alone and the job renders on it, and $script:OrthoDefaultWhy
+# says why for the job report's 'ortho-sized' entry. Only the app's own pixel size can be refused.
+function Build-JobOrtho($JobId, $OutDir, $TargetGsdM, $WithTexture = $true) {
+    $script:OrthoDefaultWhy = $null
     $tmpl = Join-Path $ConfigDir 'template.rsortho'
     $box = Join-Path $OutDir 'region.rsbox'
-    if (-not ($TargetGsdM -gt 0)) { return $null }
     if (-not (Test-Path $tmpl)) { Log "Job ${JobId}: no template.rsortho - the ortho keeps RealityScan's own pixel count"; return $null }
     if (-not (Test-Path $box)) { Log "Job ${JobId}: no region.rsbox (the squaring step did not run) - the ortho keeps RealityScan's own pixel count"; return $null }
     try {
@@ -796,13 +1086,27 @@ function Build-JobOrtho($JobId, $OutDir, $TargetGsdM) {
         # 2.1-billion ceiling and got caught by the catch below as a type error - the right
         # outcome by luck rather than by the rail that is supposed to produce it.
         $gsd = $TargetGsdM
-        # What the photos can actually resolve, from first principles: photoCount x ~20 Mpx each,
-        # /9 for 80/70% overlap, spread over the region. Validated against the two healthy jobs:
-        # predicts 1.9 cm where the app's EXIF measured 1.64, and 1.6 cm where it measured 1.46 -
-        # within 15%, always on the safe (coarser) side.
-        $supported = 0.0
-        if ($script:JobPhotoCount -gt 0) {
-            $supported = [Math]::Sqrt(($rw * $rh * 9.0) / ($script:JobPhotoCount * 20e6))
+        # What the photos can actually resolve over this region (see Get-PhotoSupportedGsd).
+        $supported = Get-PhotoSupportedGsd $rw $rh
+        # Where the grid's pixel size came from, for the report: the app's, or the photo-supported.
+        $source = 'app'
+        if (-not ($gsd -gt 0)) {
+            if (-not ($supported -gt 0)) { Log "Job ${JobId}: no pixel size from the app and no photo count to work one out - the ortho keeps RealityScan's own pixel count"; return $null }
+            $gsd = Get-PhotoSupportedGsd $rw $rh -Clamped
+            $source = 'photo-supported'
+            $limit = $null
+            if ([Math]::Round($rw / $gsd) -gt 200000 -or [Math]::Round($rh / $gsd) -gt 200000) {
+                $limit = 'the 200,000 px limit on an ortho side'
+            } elseif ($WithTexture) {
+                $tex = Get-TextureSheets $rw $rh $gsd
+                if ($tex.count -gt $tex.cap) { $limit = "the texture budget of $($tex.cap) sheets ($($tex.count) needed)" }
+            }
+            if ($limit) {
+                $script:OrthoDefaultWhy = "photo-supported size $([Math]::Round($gsd*100,2)) cm/px would exceed $limit - keeping RealityScan's default grid"
+                Log "Job ${JobId}: no pixel size from the app - $($script:OrthoDefaultWhy)"
+                return $null
+            }
+            Log "Job ${JobId}: no pixel size from the app - using the photo-supported $([Math]::Round($gsd*100,2)) cm/px"
         }
         # The app's GSD can be nonsense against the real flight (measured twice: 0.54 cm/px
         # claimed on flights whose photos hold ~2). The first version of this guard only fired
@@ -814,11 +1118,13 @@ function Build-JobOrtho($JobId, $OutDir, $TargetGsdM) {
         $wd = [Math]::Round($rw / $gsd)
         $hd = [Math]::Round($rh / $gsd)
         $beyondPhotos = ($supported -gt 0) -and ($gsd -lt ($supported / 1.5))
-        if ($beyondPhotos -or ($wd * $hd) -gt 8e9 -or $wd -gt 200000 -or $hd -gt 200000) {
+        # Only the app's figure is swapped: the photo-supported one already is the fallback.
+        if ($source -eq 'app' -and ($beyondPhotos -or ($wd * $hd) -gt 8e9 -or $wd -gt 200000 -or $hd -gt 200000)) {
             if ($supported -gt 0) {
                 $gsd = [Math]::Max(0.008, [Math]::Min(0.10, $supported))
                 $wd = [Math]::Round($rw / $gsd)
                 $hd = [Math]::Round($rh / $gsd)
+                $source = 'photo-supported'
                 Log "Job ${JobId}: requested $([Math]::Round($TargetGsdM*100,2)) cm/px is beyond what $($script:JobPhotoCount) photos hold over $([Math]::Round($rw))m x $([Math]::Round($rh))m - using the photo-supported $([Math]::Round($gsd*100,2)) cm/px instead"
             }
         }
@@ -857,7 +1163,7 @@ function Build-JobOrtho($JobId, $OutDir, $TargetGsdM) {
         $gsdCm = [Math]::Round($gsd * 100, 3)
         $script:FinalOrthoGsdM = $gsd  # the texture budget must match what the raster actually renders at
         Log "Job ${JobId}: ortho sized to ${w}x${h} px = $gsdCm cm/px over $([Math]::Round($rw))m x $([Math]::Round($rh))m"
-        Add-Report 'ortho-sized' @{ widthPx = $w; heightPx = $h; gsdCm = $gsdCm; regionM = "$([Math]::Round($rw,1))x$([Math]::Round($rh,1))" }
+        Add-Report 'ortho-sized' @{ widthPx = $w; heightPx = $h; gsdCm = $gsdCm; regionM = "$([Math]::Round($rw,1))x$([Math]::Round($rh,1))"; source = $source }
         return $out
     } catch {
         Log "Job ${JobId}: could not size the ortho ($($_.Exception.Message)) - keeping RealityScan's own pixel count"
@@ -879,17 +1185,28 @@ function Build-JobOrtho($JobId, $OutDir, $TargetGsdM) {
 # the ortho asks for. If a build rejects the keys the phase jams before doing work and the
 # minimal-mode retry drops every extra switch; if it silently ignores them the ortho is exactly
 # as blocky as before - the downside is bounded both ways.
+#
+# With no pixel size ($TargetGsdM 0: no app figure and no sized ortho grid) the budget is sized to
+# what the photos support over the region, as Build-JobOrtho does, rather than left at RealityScan's
+# default, which over a large block is coarse enough to show as blocky patches. Such a job is never
+# refused here: when that size needs more sheets than the budget allows, or the ortho kept
+# RealityScan's default grid because a photo-supported size would trip a refusal
+# ($script:OrthoDefaultWhy), the texture keeps RealityScan's default budget.
 function Build-TextureBudget($JobId, $OutDir, $TargetGsdM) {
-    if (-not ($TargetGsdM -gt 0)) { return $null }
     $box = Join-Path $OutDir 'region.rsbox'
     if (-not (Test-Path $box)) { return $null }
     try {
-        $boxText = Get-Content $box -Raw
-        $rw = 0.0; $rh = 0.0
-        if ($boxText -match 'widthHeightDepth="([-0-9.eE]+)\s+([-0-9.eE]+)') { $rw = [double]$Matches[1]; $rh = [double]$Matches[2] }
-        elseif ($boxText -match '<widthHeightDepth>\s*([-0-9.eE]+)\s+([-0-9.eE]+)') { $rw = [double]$Matches[1]; $rh = [double]$Matches[2] }
-        if (-not ($rw -gt 0 -and $rh -gt 0)) { return $null }
-        $res = 8192
+        $size = Get-RegionSize $OutDir
+        if (-not $size) { return $null }
+        $rw = $size[0]; $rh = $size[1]
+        $photoSupported = $false
+        if (-not ($TargetGsdM -gt 0)) {
+            if ($script:OrthoDefaultWhy) { return $null }
+            $TargetGsdM = Get-PhotoSupportedGsd $rw $rh -Clamped
+            if (-not ($TargetGsdM -gt 0)) { return $null }
+            $photoSupported = $true
+            Log "Job ${JobId}: no pixel size from the app - using the photo-supported $([Math]::Round($TargetGsdM*100,2)) cm/px for the texture budget"
+        }
         # Ground pixels the ortho will hold, plus ~35% for UV-island packing waste, expressed as
         # a count of res x res textures. Floor of 4 keeps small paddocks sharp. The cap bounds
         # texturing time and disk on the largest flights - but the texture IS the ortho's quality
@@ -897,10 +1214,15 @@ function Build-TextureBudget($JobId, $OutDir, $TargetGsdM) {
         # quality for fit), not silently clamp: the old cap of 64 would have textured the
         # 4,719-photo job at ~55% of the linear detail its 1.67 cm grid asks for, logged as
         # success. 256 covers grids to ~14 Gpx (256 x 8192^2 / 1.35); config can override.
-        $cap = if ($Config.maxTexSheets) { [int]$Config.maxTexSheets } else { 256 }
-        $need = ($rw / $TargetGsdM) * ($rh / $TargetGsdM) * 1.35 / ($res * $res)
-        $count = [int][Math]::Ceiling($need)
-        if ($count -lt 4) { $count = 4 }
+        $tex = Get-TextureSheets $rw $rh $TargetGsdM
+        $res = $tex.resolution
+        $cap = $tex.cap
+        $need = $tex.need
+        $count = $tex.count
+        if ($count -gt $cap -and $photoSupported) {
+            Log "Job ${JobId}: no pixel size from the app - photo-supported size $([Math]::Round($TargetGsdM*100,2)) cm/px would exceed the texture budget of $cap sheets ($count needed) - keeping RealityScan's default texture budget"
+            return $null
+        }
         if ($count -gt $cap) {
             $script:TextureRefuseReason = "This flight's ortho needs $count x ${res}px textures to carry its full detail and the texturing budget allows $cap - too large for a single rendering pass, and split rendering is not enabled yet. Refusing rather than delivering a soft ortho."
             Log "Job ${JobId}: $($script:TextureRefuseReason)"
@@ -1261,7 +1583,12 @@ function Get-RsPhases($Depth, $PhotoDir, $OutDir, $Proj, $Minimal = $false, $Wan
 # before calling a worker dead, and why 50 minutes of GPU time went to a job that had been frozen
 # for most of it. Beating from THIS loop is what makes a fast timeout safe: the beat proves the
 # worker's own main thread is running, which a separate heartbeat process could not.
-function Invoke-ToolWithBeat($JobId, $Stage, $Message, $Exe, $ToolArgs, $Pct = 0.5, $BeatSeconds = 10, $MaxMinutes = 180) {
+#
+# $DoneFile, when given, is the file the run is for (the caller removes it first): once it is on disk,
+# non-empty and has not grown for 30 seconds while the tool is still open, the run is counted as
+# done - the tool is closed and 0 returned - rather than left waiting on whatever it put up after
+# writing it. The same written-then-idle rule as Invoke-RsPhase.
+function Invoke-ToolWithBeat($JobId, $Stage, $Message, $Exe, $ToolArgs, $Pct = 0.5, $BeatSeconds = 10, $MaxMinutes = 180, $DoneFile = $null) {
     # System.Diagnostics.Process, NOT Start-Process -PassThru.
     #
     # Start-Process returns a Process object whose ExitCode can stay EMPTY even after
@@ -1304,7 +1631,12 @@ function Invoke-ToolWithBeat($JobId, $Stage, $Message, $Exe, $ToolArgs, $Pct = 0
     # Invoke-ToolWithBeat caller already treats a non-zero exit as "fall back, do not fail the job".
     $isRs = [System.IO.Path]::GetFileNameWithoutExtension($Exe) -match 'RealityScan|RealityCapture'
     $dialogLogged = ''
+    # The last RealityScan window seen before a cap fired, for a caller that has to tell a rejected
+    # command line from a slow one. Empty when the tool finished on its own.
+    $script:LastToolDialog = ''
     $t0 = Get-Date
+    $doneBytes = -1
+    $doneSince = $null
     while (-not $p.WaitForExit($BeatSeconds * 1000)) {
         $mins = [int]((Get-Date) - $t0).TotalMinutes
         Write-Status $JobId $Stage "$Message$(if ($mins -ge 1) { " - $mins min in" })" $Pct
@@ -1318,6 +1650,24 @@ function Invoke-ToolWithBeat($JobId, $Stage, $Message, $Exe, $ToolArgs, $Pct = 0
                 Log "Job ${JobId}: RealityScan has a window up during '$Stage': $txt"
             }
         }
+        # WRITTEN, THEN IDLE: the file this run is for is on disk, non-empty, and has not grown for
+        # 30 seconds while the tool is still open. The run is done; close the tool and say so.
+        if ($DoneFile) {
+            $df = Get-Item $DoneFile -ErrorAction SilentlyContinue
+            if ($df -and $df.Length -gt 0) {
+                if ($df.Length -ne $doneBytes) {
+                    $doneBytes = $df.Length
+                    $doneSince = Get-Date
+                } elseif (((Get-Date) - $doneSince).TotalSeconds -ge 30) {
+                    Log "Job ${JobId}: '$Stage' had written $([System.IO.Path]::GetFileName($DoneFile)) ($($df.Length) bytes) and it has not grown for 30 s - taking it as finished and closing $([System.IO.Path]::GetFileName($Exe)) (pid $($p.Id))"
+                    try { & taskkill /PID $p.Id /T /F 2>$null | Out-Null } catch { }
+                    try { if (-not $p.WaitForExit(15000)) { $p.Kill() } } catch { }
+                    if ($isRs) { Clear-EpicJam $JobId "closed a finished '$Stage' tool" | Out-Null }
+                    Remove-Item $out -Force -ErrorAction SilentlyContinue
+                    return 0
+                }
+            }
+        }
         if (((Get-Date) - $t0).TotalMinutes -ge $MaxMinutes) {
             Log "Job ${JobId}: '$Stage' still running after $MaxMinutes min - killing $([System.IO.Path]::GetFileName($Exe)) (pid $($p.Id)) and moving on$(if ($dialogLogged) { ". Last window seen: $dialogLogged" })"
             # /T takes the children too - RealityScan drags Epic helpers along, and an orphaned
@@ -1326,6 +1676,7 @@ function Invoke-ToolWithBeat($JobId, $Stage, $Message, $Exe, $ToolArgs, $Pct = 0
             try { if (-not $p.WaitForExit(15000)) { $p.Kill() } } catch { }
             if ($isRs) { Clear-EpicJam $JobId "killed a wedged '$Stage' tool" | Out-Null }
             Add-Report 'tool-timeout' @{ stage = $Stage; exe = [System.IO.Path]::GetFileName($Exe); minutes = $MaxMinutes; dialog = $dialogLogged }
+            $script:LastToolDialog = $dialogLogged
             Remove-Item $out -Force -ErrorAction SilentlyContinue
             return 124
         }
@@ -1375,6 +1726,10 @@ function Clear-EpicJam($JobId, $Reason) {
 }
 
 function Invoke-RsPhase($JobId, $Phase, $StageIndex, $StageCount) {
+    # True only once RealityScan has exited by itself with 0, i.e. it ran its whole command line
+    # through -quit. Every other ending (closed after going idle, jammed, cancelled, out of disk, a
+    # non-zero exit) leaves it false. Read by Restore-AlignmentAccuracy.
+    $script:PhaseExitedClean = $false
     # ALREADY DONE BY AN EARLIER PASS. The ortho pass chains the DSM export onto itself, so by
     # the time the dsm phase comes round the file is usually already on disk. Returning true here
     # skips only the RealityScan launch - the caller still delivers the artefact, so Smart Drone
@@ -1627,6 +1982,7 @@ function Invoke-RsPhase($JobId, $Phase, $StageIndex, $StageCount) {
     try { $proc.WaitForExit() } catch { }
     $code = $proc.ExitCode
     if ($null -eq $code) { $code = 0 }
+    $script:PhaseExitedClean = ($code -eq 0)
     Add-Report "phase-done-$($Phase.stage)" @{ exitCode = $code; seconds = $secs }
     Log "Job ${JobId}: [$($Phase.stage)] finished in ${secs}s (exit $code)"
     if ($code -ne 0) {
@@ -2384,6 +2740,45 @@ function Invoke-RealityScan($JobId, $PhotoDir, $OutDir, $Epsg, $Depth, $Outputs 
             Log "Job ${JobId}: dropping $sw - this RealityScan build does not accept it"
         }
     }
+    # THE CAMERA POSITION ACCURACY EVERY ALIGNING PASS RUNS WITH. A -set value can outlast the
+    # RealityScan session it was given to, so whenever the saved alignment settings name the keys
+    # (Get-AlignmentAccuracy) the aligning phase is told the accuracy outright: RTK FLIGHTS (the
+    # manifest says every photo is RTK-fixed) trust their camera positions to 3 cm across and 5 cm
+    # up (Get-RtkAccuracyArgs), and EVERY OTHER FLIGHT gets the saved values themselves
+    # (Get-SavedAccuracyArgs), so it aligns exactly as the saved settings say whatever an earlier job
+    # left behind. An RTK flight's aligning pass also puts the saved values back just before its
+    # -quit, and Restore-AlignmentAccuracy does the same in a pass of its own when the aligning pass
+    # ends any other way. With no keys in the saved settings neither is applied. The minimal command
+    # line never carries any of it.
+    $script:AlignAccuracy = Get-AlignmentAccuracy
+    $script:RtkAccuracySet = @()
+    $script:AlignAccuracySet = @()
+    if (-not $script:MinimalCli) {
+        $savedSet = @(Get-SavedAccuracyArgs $script:AlignAccuracy)
+        $quitSet = @()
+        if ($script:EveryPhotoRtkFixed) {
+            $script:RtkAccuracySet = @(Get-RtkAccuracyArgs $script:AlignAccuracy)
+            if ($script:RtkAccuracySet.Count) {
+                $script:AlignAccuracySet = $script:RtkAccuracySet
+                $quitSet = $savedSet
+                Log "Job ${JobId}: every photo is RTK-fixed - aligning with the camera position accuracy at 3 cm across and 5 cm up ($($script:RtkAccuracySet -join ' '))"
+            } else {
+                Log "Job ${JobId}: every photo is RTK-fixed, but the saved alignment settings (alignment-params.xml) name no camera position accuracy to set - aligning with RealityScan's own"
+            }
+        } elseif ($savedSet.Count) {
+            $script:AlignAccuracySet = $savedSet
+            Log "Job ${JobId}: aligning with the saved camera position accuracy ($($savedSet -join ' '))"
+        }
+        if ($script:AlignAccuracySet.Count) {
+            foreach ($ap in @($phases | Where-Object { $_.stage -eq 'aligning' })) {
+                $ap.args = @($ap.args | ForEach-Object {
+                    if ($_ -eq '-addFolder') { $script:AlignAccuracySet + @($_) }
+                    elseif ($_ -eq '-quit') { $quitSet + @($_) }
+                    else { $_ }
+                })
+            }
+        }
+    }
     # Stage count the app shows: fetch, the render phases, optimize, the ground surface when
     # there is a DSM to derive it from, and upload.
     $hasDsm = [bool]($phases | Where-Object { $_.stage -eq 'dsm' })
@@ -2401,11 +2796,21 @@ function Invoke-RealityScan($JobId, $PhotoDir, $OutDir, $Epsg, $Depth, $Outputs 
         $i++  # step 1 was fetching the photos
         $script:StageIndex = $i
         try {
-            if (-not (Invoke-RsPhase $JobId $phase $i $stageCount)) { return $false }
+            # An RTK flight's saved camera position accuracy goes back however the aligning pass
+            # ends: a clean exit, a close once it went idle, a jam kill or a cancel.
+            $phaseOk = $false
+            try { $phaseOk = Invoke-RsPhase $JobId $phase $i $stageCount }
+            finally { if ($phase.stage -eq 'aligning') { Restore-AlignmentAccuracy $JobId } }
+            if (-not $phaseOk) { return $false }
             # Straight after alignment the region exists but is turned to fit the flight. Square
             # it here, before anything is modelled or projected off it.
             if ($phase.stage -eq 'aligning') {
+                # The camera position accuracy this alignment ran with, read back from the project
+                # the aligning pass saved - before squaring saves it again.
+                Save-AlignmentAccuracy $JobId $Proj
                 Square-ReconstructionRegion $JobId $Proj | Out-Null
+                # How many of the photos joined the map (the kept piece's camera list).
+                Measure-AlignedPhotos $JobId $OutDir $Proj $PhotoDir | Out-Null
                 # region.rsbox now exists and is squared, so the ortho can be sized to the
                 # photos' own resolution. Done HERE rather than when the phase list was built,
                 # because the region is only known once alignment has run.
@@ -2421,8 +2826,12 @@ function Invoke-RealityScan($JobId, $PhotoDir, $OutDir, $Epsg, $Depth, $Outputs 
                 # DSM at 1.09 cm/px off photos that only resolve 1.8. Sizing it too also puts the
                 # DSM on the SAME grid as the ortho, so the canopy-height gate compares pixels
                 # that line up instead of resampling one onto the other.
-                if ($script:TargetOrthoGsdM -gt 0) {
-                    $jobOrtho = Build-JobOrtho $JobId $OutDir $script:TargetOrthoGsdM
+                #
+                # EVERY job that projects an ortho or a DSM is sized: to the app's pixel size, or,
+                # when the app sent none, to what the photos support (Build-JobOrtho and
+                # Build-TextureBudget work that out from the photo count and the region).
+                if ($want.ortho -or $want.dsm) {
+                    $jobOrtho = Build-JobOrtho $JobId $OutDir $script:TargetOrthoGsdM $want.ortho
                     # A refusal is not a sizing failure: the grid is honest but too large for a
                     # single pass. Degrading silently is the one outcome the owner has ruled
                     # out, so fail the job with the plain reason (the strip wiring will route
@@ -2462,6 +2871,13 @@ function Invoke-RealityScan($JobId, $PhotoDir, $OutDir, $Epsg, $Depth, $Outputs 
                             })
                             Log "Job ${JobId}: $($op.stage) phase will use $([IO.Path]::GetFileName($jobOrtho)) + region.rsbox"
                         }
+                    } else {
+                        # Every ortho job's report says how its grid was sized. Build-JobOrtho has
+                        # logged why it kept RealityScan's own, and when that was a photo-supported
+                        # size a refusal would have stopped, the report carries the reason too.
+                        $sizedInfo = @{ sized = $false; grid = "RealityScan's default" }
+                        if ($script:OrthoDefaultWhy) { $sizedInfo.why = $script:OrthoDefaultWhy }
+                        Add-Report 'ortho-sized' $sizedInfo
                     }
                 }
             }
@@ -2599,6 +3015,295 @@ function Get-GeoTransform($Path, $O4w, $TempDir) {
     } catch { return $null }
 }
 
+# ---- Trim to the ground the photos cover ------------------------------------------------------
+#
+# RealityScan fills the whole rectangle of the reconstruction region, and on a strip flown across a
+# block that rectangle is mostly ground no photo saw: texture smeared across it in streaks and
+# stretched triangles, or left black. The manifest's coverage outline (the convex hull of every
+# photo position in NZTM) is grown by a photo's full ground diagonal, and never by less than 30 m,
+# so that ground any photo saw stays in even where the real footprint is bigger than the flight
+# check's pixel size says (ground below take-off, a second flying height, a tilted gimbal) and at
+# the hull's corners. The ortho and the DSM are cut to it in the COG conversion, so ground outside
+# it is transparent (or NoData) and the files hold only the photographed area. With no outline (an
+# older app), or a trim that would keep less than half the rectangle (an outline that cannot be
+# right), the whole rectangle is kept.
+
+# The manifest's coverage as @{ points = @(@(x, y), ...); widthPx; heightPx; photoGsdM; epsg }, or
+# $null when it is absent or unusable.
+function Read-Coverage($Manifest) {
+    try {
+        $c = if ($Manifest) { $Manifest.coverage } else { $null }
+        if (-not $c -or -not $c.outline) { return $null }
+        $inv = [Globalization.CultureInfo]::InvariantCulture
+        $float = [Globalization.NumberStyles]::Float
+        $pts = @()
+        foreach ($p in @($c.outline)) {
+            $x = 0.0; $y = 0.0
+            if (@($p).Count -ge 2 -and
+                [double]::TryParse("$(@($p)[0])", $float, $inv, [ref]$x) -and
+                [double]::TryParse("$(@($p)[1])", $float, $inv, [ref]$y)) { $pts += , @($x, $y) }
+        }
+        $w = 0.0; $h = 0.0; $g = 0.0
+        [void][double]::TryParse("$($c.photoWidthPx)", $float, $inv, [ref]$w)
+        [void][double]::TryParse("$($c.photoHeightPx)", $float, $inv, [ref]$h)
+        [void][double]::TryParse("$($c.photoGsdM)", $float, $inv, [ref]$g)
+        if ($pts.Count -lt 2 -or -not ($w -gt 0) -or -not ($h -gt 0)) { return $null }
+        $epsg = 2193
+        if ($c.epsg) { $epsg = [int]$c.epsg }
+        return @{ points = $pts; widthPx = $w; heightPx = $h; photoGsdM = $g; epsg = $epsg }
+    } catch { return $null }
+}
+
+# An outline grown outward by $Distance metres: the convex hull of every point moved out by a
+# 16-sided polygon drawn round the circle of that radius, so the grown outline is never nearer
+# than $Distance to the original anywhere. $Points are @(x, y) pairs; the result is the grown ring
+# as @(x, y) pairs, counter-clockwise, not closed.
+function Grow-Outline($Points, $Distance, $Sides = 16) {
+    $r = [double]$Distance / [Math]::Cos([Math]::PI / $Sides)
+    $cloud = New-Object System.Collections.Generic.List[object]
+    foreach ($p in $Points) {
+        for ($k = 0; $k -lt $Sides; $k++) {
+            $a = 2.0 * [Math]::PI * $k / $Sides
+            $cloud.Add(@(([double]$p[0] + $r * [Math]::Cos($a)), ([double]$p[1] + $r * [Math]::Sin($a))))
+        }
+    }
+    $s = @($cloud | Sort-Object { $_[0] }, { $_[1] })
+    # Monotone chain: the lower hull left to right, then the upper hull right to left.
+    $hull = New-Object System.Collections.Generic.List[object]
+    foreach ($pass in @(, $s) + @(, @($s[($s.Count - 1)..0]))) {
+        $start = $hull.Count
+        foreach ($q in $pass) {
+            while (($hull.Count - $start) -ge 2) {
+                $o = $hull[$hull.Count - 2]; $b = $hull[$hull.Count - 1]
+                $cross = ($b[0] - $o[0]) * ($q[1] - $o[1]) - ($b[1] - $o[1]) * ($q[0] - $o[0])
+                if ($cross -gt 0) { break }
+                $hull.RemoveAt($hull.Count - 1)
+            }
+            $hull.Add($q)
+        }
+        $hull.RemoveAt($hull.Count - 1)
+    }
+    # Callers wrap the call in @(): a plain return unrolls the pairs into the pipeline.
+    return $hull.ToArray()
+}
+
+# Area of a ring of @(x, y) pairs, in the ring's units squared.
+function Get-RingArea($Ring) {
+    $a = 0.0
+    $n = @($Ring).Count
+    for ($i = 0; $i -lt $n; $i++) {
+        $p = $Ring[$i]; $q = $Ring[($i + 1) % $n]
+        $a += [double]$p[0] * [double]$q[1] - [double]$q[0] * [double]$p[1]
+    }
+    return [Math]::Abs($a) / 2.0
+}
+
+# A convex ring clipped to an axis-aligned rectangle (Sutherland-Hodgman), as @(x, y) pairs.
+function Clip-Ring($Ring, $MinX, $MinY, $MaxX, $MaxY) {
+    $poly = @($Ring)
+    # Each edge: which coordinate it bounds, the bound, and whether points inside sit above it.
+    foreach ($edge in @(@(0, $MinX, $true), @(0, $MaxX, $false), @(1, $MinY, $true), @(1, $MaxY, $false))) {
+        if ($poly.Count -eq 0) { break }
+        $axis = $edge[0]; $c = [double]$edge[1]; $above = $edge[2]
+        $out = New-Object System.Collections.Generic.List[object]
+        for ($i = 0; $i -lt $poly.Count; $i++) {
+            $cur = $poly[$i]; $prev = $poly[($i + $poly.Count - 1) % $poly.Count]
+            $curIn = if ($above) { $cur[$axis] -ge $c } else { $cur[$axis] -le $c }
+            $prevIn = if ($above) { $prev[$axis] -ge $c } else { $prev[$axis] -le $c }
+            if ($curIn -ne $prevIn) {
+                $t = ($c - $prev[$axis]) / ($cur[$axis] - $prev[$axis])
+                $other = 1 - $axis
+                $v = $prev[$other] + $t * ($cur[$other] - $prev[$other])
+                if ($axis -eq 0) { $out.Add(@($c, $v)) } else { $out.Add(@($v, $c)) }
+            }
+            if ($curIn) { $out.Add($cur) }
+        }
+        $poly = $out.ToArray()
+    }
+    # Callers wrap the call in @(), as for Grow-Outline.
+    return $poly
+}
+
+# A raster's grid as it is on disk when called: @{ gt; width; height; bands; hasAlpha; noData }, or
+# $null. Read through a file for the same reasons as Get-GeoTransform. noData is the first band's
+# NoData value as gdalinfo writes it ($null when it has none); bands is how many bands it has (0 when
+# gdalinfo lists none); hasAlpha is any band marked Alpha.
+function Get-RasterGrid($Path, $O4w, $TempDir) {
+    if (-not (Test-Path $Path)) { return $null }
+    $tmp = Join-Path $TempDir ("grid-" + [System.IO.Path]::GetFileNameWithoutExtension($Path) + ".json")
+    Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    try {
+        $gi = Start-Process $O4w -ArgumentList 'gdalinfo', '-json', '-nomd', '-norat', '-noct', "`"$Path`"" -PassThru -NoNewWindow `
+            -RedirectStandardOutput $tmp -RedirectStandardError (Join-Path $TempDir 'gdalinfo-err.txt')
+        $gi.WaitForExit(120000) | Out-Null
+        $txt = if (Test-Path $tmp) { Get-Content $tmp -Raw } else { '' }
+        $m = [regex]::Match($txt, '"geoTransform"\s*:\s*\[([^\]]*)\]')
+        $ms = [regex]::Match($txt, '"size"\s*:\s*\[\s*(\d+)\s*,\s*(\d+)\s*\]')
+        if (-not $m.Success -or -not $ms.Success) { return $null }
+        $gt = @($m.Groups[1].Value -split ',' | ForEach-Object { [double]$_.Trim() })
+        if ($gt.Count -lt 6) { return $null }
+        $nd = [regex]::Match($txt, '"noDataValue"\s*:\s*"?([^",\s}\]]+)')
+        return @{
+            gt = $gt; width = [int]$ms.Groups[1].Value; height = [int]$ms.Groups[2].Value
+            bands = [regex]::Matches($txt, '"band"\s*:\s*\d+').Count
+            hasAlpha = ($txt -match '"colorInterpretation"\s*:\s*"Alpha"')
+            noData = if ($nd.Success) { $nd.Groups[1].Value } else { $null }
+        }
+    } catch { return $null }
+}
+
+# Where the grown outline lands on a raster's grid: the extent to keep (-te), snapped outward to
+# the raster's own pixel lattice and held inside the raster, with its pixel size (-tr), so the kept
+# pixels are copied 1:1 rather than resampled by a sub-pixel offset - the extent -crop_to_cutline
+# would take, placed on the source grid. Also the ground kept (the outline inside the raster) and
+# the rectangle's own area, in hectares. $null for a rotated raster or an outline that misses it.
+function Get-TrimPlan($Ring, $Grid) {
+    $gt = $Grid.gt
+    if (-not $gt -or $gt.Count -lt 6) { return $null }
+    $x0 = [double]$gt[0]; $xr = [double]$gt[1]; $y0 = [double]$gt[3]; $yr = -[double]$gt[5]
+    if (-not ($xr -gt 0 -and $yr -gt 0 -and $Grid.width -gt 0 -and $Grid.height -gt 0)) { return $null }
+    if ([Math]::Abs([double]$gt[2]) / $xr -gt 1e-6 -or [Math]::Abs([double]$gt[4]) / $yr -gt 1e-6) { return $null }
+    $rx1 = $x0 + $Grid.width * $xr; $ry0 = $y0 - $Grid.height * $yr
+    $kept = @(Clip-Ring $Ring $x0 $ry0 $rx1 $y0)
+    if ($kept.Count -lt 3) { return $null }
+    $xs = @($kept | ForEach-Object { [double]$_[0] }); $ys = @($kept | ForEach-Object { [double]$_[1] })
+    $minX = ($xs | Measure-Object -Minimum).Minimum; $maxX = ($xs | Measure-Object -Maximum).Maximum
+    $minY = ($ys | Measure-Object -Minimum).Minimum; $maxY = ($ys | Measure-Object -Maximum).Maximum
+    $c0 = [Math]::Max(0, [Math]::Floor(($minX - $x0) / $xr + 1e-9))
+    $c1 = [Math]::Min($Grid.width, [Math]::Ceiling(($maxX - $x0) / $xr - 1e-9))
+    $r0 = [Math]::Max(0, [Math]::Floor(($y0 - $maxY) / $yr + 1e-9))
+    $r1 = [Math]::Min($Grid.height, [Math]::Ceiling(($y0 - $minY) / $yr - 1e-9))
+    if ($c1 -le $c0 -or $r1 -le $r0) { return $null }
+    return @{
+        te = @(($x0 + $c0 * $xr), ($y0 - $r1 * $yr), ($x0 + $c1 * $xr), ($y0 - $r0 * $yr))
+        tr = @($xr, $yr)
+        widthPx = [long]($c1 - $c0); heightPx = [long]($r1 - $r0)
+        keptHa = (Get-RingArea $kept) / 1e4
+        rectangleHa = ($Grid.width * $xr * $Grid.height * $yr) / 1e4
+    }
+}
+
+# The cutline for this job: the coverage outline grown by a photo's full ground diagonal (pixel size
+# x sqrt(width^2 + height^2), on the largest photo in the folder, which is the size the manifest
+# carries), and never by less than 30 m, written as GeoJSON in the outline's EPSG. The pixel size is
+# the flight check's when the app sent one, else what the photos support over the region. Worked
+# out once per job: @{ path; ring; growM; diagonalM; gsdM; from }, or $null when there is no outline
+# or no pixel size to grow it by (the whole rectangle is then kept).
+function Write-CoverageCutline($JobId, $OutDir) {
+    if ($script:CoverageCut) { return $script:CoverageCut }
+    if ($script:CoverageCut -eq $false) { return $null }
+    $cov = $script:Coverage
+    if (-not $cov) { return $null }
+    $gsd = 0.0; $from = ''
+    if ($cov.photoGsdM -ge 0.002 -and $cov.photoGsdM -le 0.5) { $gsd = [double]$cov.photoGsdM; $from = 'flight check' }
+    else {
+        $size = Get-RegionSize $OutDir
+        if ($size) { $gsd = Get-PhotoSupportedGsd $size[0] $size[1] -Clamped; $from = 'photo-supported' }
+    }
+    if (-not ($gsd -gt 0)) {
+        Log "Job ${JobId}: no pixel size to grow the coverage outline by - keeping the whole rectangle"
+        $script:CoverageCut = $false
+        return $null
+    }
+    $wPx = [double]$cov.widthPx; $hPx = [double]$cov.heightPx
+    $diagPx = [Math]::Sqrt($wPx * $wPx + $hPx * $hPx)
+    $diagM = $gsd * $diagPx
+    $grow = [Math]::Max(30.0, $diagM)
+    $ring = @(Grow-Outline $cov.points $grow)
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $coords = (@($ring) + @(, $ring[0]) | ForEach-Object {
+        '[' + [Math]::Round([double]$_[0], 3).ToString('R', $inv) + ',' + [Math]::Round([double]$_[1], 3).ToString('R', $inv) + ']'
+    }) -join ','
+    $path = Join-Path $OutDir 'coverage-cutline.geojson'
+    $json = '{"type":"FeatureCollection","crs":{"type":"name","properties":{"name":"urn:ogc:def:crs:EPSG::' + [int]$cov.epsg + '"}},' +
+            '"features":[{"type":"Feature","properties":{},"geometry":{"type":"Polygon","coordinates":[[' + $coords + ']]}}]}'
+    [IO.File]::WriteAllText($path, $json)
+    Log "Job ${JobId}: coverage outline of $(@($cov.points).Count) points grown by $([Math]::Round($grow, 1)) m (a photo's ground diagonal: $([Math]::Round($gsd * 100, 2)) cm/px x $([Math]::Round($diagPx)) px = $([Math]::Round($diagM, 1)) m from the $from pixel size, $($cov.widthPx)x$($cov.heightPx) px photos$(if ($grow -gt $diagM) { '; raised to the 30 m minimum' }))"
+    $script:CoverageCut = @{ path = $path; ring = $ring; growM = $grow; diagonalM = $diagM; gsdM = $gsd; from = $from }
+    return $script:CoverageCut
+}
+
+# Write $Src to $Dst as a COG cut to the coverage outline, in the one gdalwarp pass that also does
+# the conversion (and the tier's downsample, $Tr). The ortho comes out with an alpha band: its own
+# when its last band is marked alpha (gdalwarp carries a source alpha band through on its own), else
+# one added by -dstalpha. An ortho with a 4th band that is not marked alpha keeps the whole
+# rectangle, because -dstalpha would add a 5th. A DSM keeps the way it already marks voids, because
+# every height reader in the app follows it (heightGate, canopyBand, build-dem.py): its alpha band
+# when RealityScan wrote one (-dstalpha rebuilds it, Float32 like the heights), otherwise its NoData
+# value (-dstnodata, -9999 when it declares none) on a single band - an alpha band bolted onto a
+# single-band DSM changes its shape. A trim that would keep less than half the rectangle means the
+# outline cannot be right, and the whole rectangle is kept.
+# Returns 0 when the trimmed COG is written, $null when the raster should be converted whole.
+function Invoke-CoverageTrim($JobId, $OutDir, $Name, $Src, $Dst, $Epsg, $Tr, $Stage, $O4w) {
+    $cut = Write-CoverageCutline $JobId $OutDir
+    if (-not $cut) { return $null }
+    if ($Epsg -and [int]$Epsg -ne [int]$script:Coverage.epsg) {
+        Log "Job ${JobId}: the coverage outline is in EPSG:$($script:Coverage.epsg) and $Name in EPSG:$Epsg - keeping the whole rectangle"
+        return $null
+    }
+    $grid = Get-RasterGrid $Src $O4w $TempDir
+    $plan = if ($grid) { Get-TrimPlan $cut.ring $grid } else { $null }
+    if (-not $plan) {
+        Log "Job ${JobId}: the coverage outline could not be placed on $Name (unreadable, rotated or not overlapping) - keeping the whole rectangle"
+        return $null
+    }
+    $pct = if ($plan.rectangleHa -gt 0) { [Math]::Round(100.0 * $plan.keptHa / $plan.rectangleHa) } else { 0 }
+    if (-not ($plan.rectangleHa -gt 0) -or ($plan.keptHa / $plan.rectangleHa) -lt 0.5) {
+        Log "Job ${JobId}: trimming $Name would keep only $([Math]::Round($plan.keptHa, 1)) ha of the $([Math]::Round($plan.rectangleHa, 1)) ha rectangle ($pct%) with the outline grown $([Math]::Round($cut.growM, 1)) m - less than half, so the outline is suspect; keeping the whole rectangle"
+        return $null
+    }
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    # Always an array, even of one switch, so $fill[0] is the switch and not its first character.
+    $fill = @()
+    if ($Name -like 'dsm*') {
+        if ($grid.hasAlpha) { $fill = @('-dstalpha') }
+        else { $fill = @('-dstnodata', $(if ($grid.noData) { "$($grid.noData)" } else { '-9999' })) }
+    } elseif (-not $grid.hasAlpha) {
+        if ($grid.bands -ge 4) {
+            Log "Job ${JobId}: $Name has $($grid.bands) bands and none is marked alpha - keeping the whole rectangle rather than adding a $($grid.bands + 1)th band to it"
+            return $null
+        }
+        $fill = @('-dstalpha')
+    }
+    $res = if ($Tr -and @($Tr).Count) { @($Tr) } else { @('-tr', ([double]$plan.tr[0]).ToString('R', $inv), ([double]$plan.tr[1]).ToString('R', $inv), '-r', 'near') }
+    $srsArgs = if ($Epsg) { @('-s_srs', "EPSG:$Epsg", '-t_srs', "EPSG:$Epsg") } else { @() }
+    $te = @($plan.te | ForEach-Object { ([double]$_).ToString('R', $inv) })
+    Remove-Item $Dst -Force -ErrorAction SilentlyContinue
+    $wrc = Invoke-ToolWithBeat $JobId $Stage "Trimming $Name to the ground the photos cover..." $O4w `
+        (@('gdalwarp', '-of', 'COG', '-overwrite') + $srsArgs + @('-cutline', $cut.path, '-te') + $te + $res + $fill +
+         @('-multi', '-wo', 'NUM_THREADS=ALL_CPUS', '-co', 'COMPRESS=DEFLATE', '-co', 'PREDICTOR=YES', '-co', 'NUM_THREADS=ALL_CPUS',
+           '-co', 'BIGTIFF=IF_SAFER', '-co', 'OVERVIEWS=AUTO', $Src, $Dst)) 0.5
+    if ($wrc -ne 0 -or -not (Test-Path $Dst)) {
+        Remove-Item $Dst -Force -ErrorAction SilentlyContinue
+        Log "Job ${JobId}: trimming $Name failed (exit $wrc) - converting the whole rectangle instead"
+        return $null
+    }
+    Log "Job ${JobId}: $Name trimmed to the ground the photos cover - kept $([Math]::Round($plan.keptHa, 1)) ha of the $([Math]::Round($plan.rectangleHa, 1)) ha rectangle ($pct%), $($plan.widthPx)x$($plan.heightPx) px, outline grown $([Math]::Round($cut.growM, 1)) m"
+    Add-Report 'trimmed' @{
+        raster = ($Name -replace '\.tif$', ''); keptHa = [Math]::Round($plan.keptHa, 2); rectangleHa = [Math]::Round($plan.rectangleHa, 2)
+        keptPct = $pct; widthPx = $plan.widthPx; heightPx = $plan.heightPx
+        marginM = [Math]::Round($cut.growM, 2); photoDiagonalM = [Math]::Round($cut.diagonalM, 2)
+        pixelCm = [Math]::Round($cut.gsdM * 100, 3); pixelFrom = $cut.from
+        fill = $(if ($fill.Count) { $fill[0] } else { 'source alpha' })
+    }
+    return 0
+}
+
+# Whether this job has already converted $Name to a COG and the file at $Path is still the one that
+# conversion wrote: the job report's 'cog-converted' entry for it (written by Optimize-GeoTiffs)
+# names the same size and the same write time. A raster written again since is not.
+function Test-RasterConverted($Name, $Path) {
+    if ($null -eq $script:Report) { return $false }
+    $item = Get-Item $Path -ErrorAction SilentlyContinue
+    if (-not $item) { return $false }
+    $written = $item.LastWriteTimeUtc.ToString('o')
+    foreach ($s in @($script:Report.stages)) {
+        if ($s.stage -eq 'cog-converted' -and $s.info -and "$($s.info.raster)" -eq $Name -and
+            [long]$s.info.bytes -eq $item.Length -and "$($s.info.written)" -eq $written) { return $true }
+    }
+    return $false
+}
+
 # Convert ortho.tif / dsm.tif into Cloud Optimized GeoTIFFs in place (best-effort; requires the
 # optional OSGeo4W GDAL install). A failure leaves the plain GeoTIFF — the app handles both.
 # $Only restricts the pass to a single named raster. Delivery is pipelined now: the ortho is
@@ -2623,6 +3328,14 @@ function Optimize-GeoTiffs($JobId, $OutDir, $AssignEpsg = $null, $Only = $null) 
         # twice, for a byte-identical result.
         $dstItem = Get-Item $dst -ErrorAction SilentlyContinue
         if ($dstItem -and $dstItem.Length -gt 0 -and $dstItem.LastWriteTime -ge (Get-Item $src).LastWriteTime) {
+            Log "Job ${JobId}: $name is already optimized - skipping"
+            continue
+        }
+        # A finished conversion is renamed back to the raster's own name, so the *.cog.tif above is
+        # gone by then. A raster this job converted, still exactly as that conversion left it
+        # (Test-RasterConverted), is skipped too: the end-of-job pass leaves a delivered COG as it
+        # is rather than converting it, and cutting it to the coverage outline, a second time.
+        if (Test-RasterConverted $name $src) {
             Log "Job ${JobId}: $name is already optimized - skipping"
             continue
         }
@@ -2803,13 +3516,25 @@ function Optimize-GeoTiffs($JobId, $OutDir, $AssignEpsg = $null, $Only = $null) 
                 Log "Job ${JobId}: WARNING - could not read $name's pixel size, so its export tier was not applied; it ships at the projection grid."
             }
         }
-        $rc = Invoke-ToolWithBeat $JobId $stageName "Optimizing $name for instant display..." $o4w `
-            (@('gdal_translate', '-of', 'COG') + $srs + $tr + @('-co', 'COMPRESS=DEFLATE', '-co', 'PREDICTOR=YES',
-              '-co', 'NUM_THREADS=ALL_CPUS', '-co', 'BIGTIFF=IF_SAFER', '-co', 'OVERVIEWS=AUTO', $src, $dst)) 0.5
+        # The ortho and the DSM are cut to the ground the photos cover in this same pass when the
+        # manifest carries the coverage outline (Invoke-CoverageTrim); anything else, or a trim
+        # that cannot be done, is converted whole exactly as before.
+        $rc = $null
+        if (($name -eq 'ortho.tif' -or $name -eq 'dsm.tif') -and $script:Coverage) {
+            $rc = Invoke-CoverageTrim $JobId $OutDir $name $src $dst $AssignEpsg $tr $stageName $o4w
+        }
+        if ($null -eq $rc) {
+            $rc = Invoke-ToolWithBeat $JobId $stageName "Optimizing $name for instant display..." $o4w `
+                (@('gdal_translate', '-of', 'COG') + $srs + $tr + @('-co', 'COMPRESS=DEFLATE', '-co', 'PREDICTOR=YES',
+                  '-co', 'NUM_THREADS=ALL_CPUS', '-co', 'BIGTIFF=IF_SAFER', '-co', 'OVERVIEWS=AUTO', $src, $dst)) 0.5
+        }
         if ($rc -eq 0 -and (Test-Path $dst)) {
             Remove-Item $src -Force
             Rename-Item $dst $name
             Log "Job ${JobId}: $name optimized to COG"
+            # What Test-RasterConverted recognises this conversion by.
+            $converted = Get-Item $src -ErrorAction SilentlyContinue
+            if ($converted) { Add-Report 'cog-converted' @{ raster = $name; bytes = $converted.Length; written = $converted.LastWriteTimeUtc.ToString('o') } }
         } else {
             Remove-Item $dst -Force -ErrorAction SilentlyContinue
             Log "Job ${JobId}: COG optimization of $name failed - uploading the plain GeoTIFF"
@@ -3408,6 +4133,51 @@ function Build-Dem($JobId, $OutDir) {
     }
 }
 
+# ---- The manifest's photo list ----------------------------------------------------------------
+# A manifest photo is fetched only when its name is a plain file name (no path separator, not '.' or
+# '..', nothing Windows refuses in a file name; a name such as 'IMG_0001..JPG' is a plain file name) and its key is either a library photo,
+# photolib/<SHA-1 as 40 lowercase hex>.<lowercase extension>, or an object under this job's own
+# jobs/<id>/ prefix. Returns $null when every entry passes, otherwise a sentence naming the first
+# entry that does not. Checked before anything is fetched, so a bad entry fails the job with
+# nothing written.
+function Get-ManifestPhotoProblem($JobId, $Photos) {
+    $jobPrefix = "jobs/$JobId/"
+    foreach ($p in @($Photos)) {
+        $name = "$($p.name)"
+        $key = "$($p.key)"
+        if (-not $name.Trim() -or $name.Contains('/') -or $name.Contains('\') -or $name.Trim() -eq '.' -or $name.Trim() -eq '..' -or
+            $name.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0) {
+            return "the photo name '$name' is not a plain file name"
+        }
+        if ($key -cmatch '^photolib/[0-9a-f]{40}\.[a-z0-9]{1,8}$') { continue }
+        if ($key.StartsWith($jobPrefix, [StringComparison]::Ordinal) -and $key.Length -gt $jobPrefix.Length -and
+            -not $key.Contains('..') -and -not $key.Contains('\')) { continue }
+        return "the photo '$name' is stored at '$key', outside the photo library and this job's own folder"
+    }
+    return $null
+}
+
+# Once the photos are on disk, every library photo must hash to the SHA-1 its key names. Throws,
+# failing the job, when any does not (or is missing). $Beat, when given, is run every few seconds
+# with the number of photos checked so far.
+function Assert-PhotoFingerprints($PhotoDir, $Photos, $Beat = $null) {
+    $bad = @()
+    $done = 0
+    $last = Get-Date
+    foreach ($p in @($Photos)) {
+        $done++
+        if ("$($p.key)" -cmatch '^photolib/([0-9a-f]{40})\.') { $want = $Matches[1] } else { continue }
+        $file = Join-Path $PhotoDir "$($p.name)"
+        $got = if (Test-Path -LiteralPath $file -PathType Leaf) { (Get-FileHash -LiteralPath $file -Algorithm SHA1).Hash.ToLowerInvariant() } else { '' }
+        if ($got -ne $want) { $bad += "$($p.name)" }
+        if ($Beat -and ((Get-Date) - $last).TotalSeconds -ge 3) { $last = Get-Date; & $Beat $done }
+    }
+    if ($bad.Count) {
+        $named = (@($bad) | Select-Object -First 3) -join ', '
+        if ($bad.Count -gt 3) { $named += ', ...' }
+        throw "Photo check failed: $($bad.Count) photo(s) did not match the fingerprint they were uploaded with ($named), so the job was stopped before rendering. Start the job again."
+    }
+}
 
 function Invoke-Job($JobId) {
     $jobDir = Join-Path $WorkDir $JobId
@@ -3499,7 +4269,23 @@ function Invoke-Job($JobId) {
         # (never-degrade policy) and the final grid recorded for the strip planner.
         $script:OrthoRefuseReason = $null
         $script:TextureRefuseReason = $null
+        $script:OrthoDefaultWhy = $null
         $script:PlannedGridRows = 0; $script:PlannedGridCols = 0; $script:PlannedGridGsdM = 0
+        # THE GROUND THE PHOTOS COVER (manifest.coverage): the convex hull of the photo positions in
+        # NZTM and the photos' size, which Optimize-GeoTiffs trims the ortho and the DSM to. Absent
+        # (an older app) keeps the whole rectangle. The cutline itself is worked out once, when the
+        # first raster is converted (Write-CoverageCutline).
+        $script:Coverage = Read-Coverage $manifest
+        $script:CoverageCut = $null
+        if ($script:Coverage) { Log "Job ${JobId}: coverage outline of $(@($script:Coverage.points).Count) points, photos $($script:Coverage.widthPx)x$($script:Coverage.heightPx) px" }
+        elseif ($manifest -and -not $manifest.type) { Log "Job ${JobId}: no coverage outline in the manifest - the ortho and DSM keep the whole rectangle" }
+        # EVERY PHOTO RTK-FIXED (manifest.everyPhotoRtkFixed, true only when the app counted an RTK
+        # FIXED solution on every photo): the aligning phase trusts the camera positions to 3 cm
+        # across and 5 cm up. Absent or anything else aligns with the saved settings' own values.
+        $script:EveryPhotoRtkFixed = [bool]($manifest -and $manifest.everyPhotoRtkFixed -eq $true)
+        $script:AlignAccuracy = $null
+        $script:RtkAccuracySet = @()
+        $script:AlignAccuracySet = @()
 
         # 'optimize' jobs skip RealityScan entirely: download one GeoTIFF, COG-convert it on this
         # machine's cores, send it back. (Accelerates imports of orthos made in other programs.)
@@ -3650,6 +4436,8 @@ function Invoke-Job($JobId) {
             # operator watches is Get-ChildItem on the photo folder, so it ticks up as the bytes
             # actually arrive and cannot freeze at zero while a fallback path does the real work.
             $list = @($manifest.photos)
+            $photoProblem = Get-ManifestPhotoProblem $JobId $list
+            if ($photoProblem) { throw "This job's photo list cannot be used: $photoProblem. Nothing was downloaded." }
             $total = $list.Count
             $photolib = @($list | Where-Object { $_.key -like 'photolib/*' })
             $otherKeys = @($list | Where-Object { $_.key -notlike 'photolib/*' })
@@ -3718,6 +4506,9 @@ function Invoke-Job($JobId) {
                 if (((Get-Date) - $lastBeat).TotalSeconds -ge 3) { $lastBeat = Get-Date; & $beat }
             }
             & $beat
+            # Each library photo is hashed and compared with the SHA-1 in its key before rendering.
+            $hashBeat = { param($n) Write-Status $JobId 'downloading' "Checking your photos ($n / $($photolib.Count))..." 1 -StageIndex 1 }
+            Assert-PhotoFingerprints $photoDir $photolib $hashBeat
         } else {
             # Retry the sync — a transient S3/network hiccup shouldn't kill the whole job — and
             # keep the CLI's own error text so a real failure travels back to the app readable.
@@ -4103,16 +4894,14 @@ function Restore-AgentChannel {
 }
 
 # ---- Self-update ------------------------------------------------------------------------------
-# Every start looks for a NEWER script in two places and installs the newest it finds:
-#   1. the public release feed (worker-latest) — republished by CI on every app-repo build, so a
-#      merged worker change deploys itself with no AWS hands involved at all;
-#   2. the S3 slot — the original channel, kept as fallback and healed from the feed (below), so
-#      the refresh flow and any feed outage still converge on the newest script.
-# Judged by the ScriptVersion INSIDE the file, never by hash: with two sources a hash-compare
-# would flip-flop between them; a strict newer-than compare converges. (Field pain that built the
-# original: three stale-script incidents in two days.)
-# A RAW file on the releases repo, deliberately NOT a release asset: a rolling release entry
-# hijacked the app's update feed (electron-updater takes the newest releases.atom entry).
+# Every start fetches the worker script from the public release feed, where CI republishes it on
+# every app-repo build together with its SHA-256 (smartdrone-worker.ps1.sha256, beside it, in the
+# same commit). The feed is the only source: the jobs bucket is neither read nor written here.
+# The fetched script is installed only when its ScriptVersion is newer than the running one's AND
+# its SHA-256 matches the published one. A feed that cannot be reached, a missing .sha256 or a
+# mismatch leaves the running script in place and is logged.
+# A RAW file on the releases repo, not a release asset: electron-updater takes the newest
+# releases.atom entry as the app's update, so a rolling release entry would take over that feed.
 $WorkerFeedUrl = 'https://raw.githubusercontent.com/bobby500/smart-drone-releases/main/worker/smartdrone-worker.ps1'
 
 function Get-WorkerVersionFrom($Path) {
@@ -4133,46 +4922,55 @@ function Compare-WorkerVersion($a, $b) {
     return 0
 }
 
+# The SHA-256 a published .sha256 file names (its first run of exactly 64 hex digits, lower-cased),
+# or $null when it names none.
+function Read-Sha256Text($Text) {
+    $m = [regex]::Match("$Text", '(?<![0-9A-Fa-f])[0-9A-Fa-f]{64}(?![0-9A-Fa-f])')
+    if (-not $m.Success) { return $null }
+    return $m.Value.ToLowerInvariant()
+}
+
+# Starts the scheduled task again a few seconds later and ends this process, so the task comes
+# back up running the script just installed.
+function Restart-WorkerTask {
+    Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 4; Start-ScheduledTask -TaskName SmartDroneWorker'
+    exit
+}
+
 function Update-Self {
     $self = Join-Path $ConfigDir 'smartdrone-worker.ps1'
     $mine = Get-WorkerVersionFrom $self
     $feedTmp = Join-Path $TempDir 'smartdrone-worker.feed.ps1'
-    $s3Tmp = Join-Path $TempDir 'smartdrone-worker.s3.ps1'
+    $shaTmp = Join-Path $TempDir 'smartdrone-worker.feed.sha256'
     try {
-        $best = $null; $bestPath = $null; $bestSource = ''
         try {
             Invoke-WebRequest $WorkerFeedUrl -OutFile $feedTmp -UseBasicParsing -TimeoutSec 30
-            $v = Get-WorkerVersionFrom $feedTmp
-            if ($v) { $best = $v; $bestPath = $feedTmp; $bestSource = 'release feed' }
-        } catch { Log "Self-update: release feed unreachable ($($_.Exception.Message)) - trying S3" }
-        if ((Invoke-AwsQuiet s3 cp "s3://$Bucket/worker/smartdrone-worker.ps1" $s3Tmp --only-show-errors) -eq 0 -and (Test-Path $s3Tmp)) {
-            $v = Get-WorkerVersionFrom $s3Tmp
-            if ($v -and ((Compare-WorkerVersion $v $best) -gt 0 -or -not $best)) { $best = $v; $bestPath = $s3Tmp; $bestSource = 'S3' }
-        }
-        if (-not $best) { return }
-        if ((Compare-WorkerVersion $best $mine) -le 0 -and $mine) {
-            # Already current — but if the FEED is ahead of S3, heal the S3 copy quietly so the
-            # refresh flow and airgapped paths serve the newest script too.
-            if ($bestSource -eq 'release feed' -and (Test-Path $s3Tmp)) {
-                $s3v = Get-WorkerVersionFrom $s3Tmp
-                if ((Compare-WorkerVersion $best $s3v) -gt 0) {
-                    Invoke-AwsQuiet s3 cp $bestPath "s3://$Bucket/worker/smartdrone-worker.ps1" --only-show-errors | Out-Null
-                    Log "Self-update: S3 copy was behind the feed - healed to $($best.text)"
-                }
-            }
+        } catch {
+            Log "Self-update: release feed unreachable ($($_.Exception.Message)) - keeping the installed script"
             return
         }
-        Copy-Item $bestPath $self -Force
-        Log "Self-update: $($best.text) installed from $bestSource (was $(if ($mine) { $mine.text } else { 'unknown' })) - restarting the task into it"
-        if ($bestSource -eq 'release feed') {
-            Invoke-AwsQuiet s3 cp $self "s3://$Bucket/worker/smartdrone-worker.ps1" --only-show-errors | Out-Null
+        $best = Get-WorkerVersionFrom $feedTmp
+        if (-not $best) { Log "Self-update: the release feed's script carries no ScriptVersion - not installed"; return }
+        if ($mine -and (Compare-WorkerVersion $best $mine) -le 0) { return }
+        $want = $null
+        try {
+            Invoke-WebRequest ($WorkerFeedUrl + '.sha256') -OutFile $shaTmp -UseBasicParsing -TimeoutSec 30
+            $want = Read-Sha256Text (Get-Content -LiteralPath $shaTmp -Raw)
+        } catch {
+            Log "Self-update: could not fetch the published SHA-256 ($($_.Exception.Message))"
         }
-        Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 4; Start-ScheduledTask -TaskName SmartDroneWorker'
-        exit
+        $got = (Get-FileHash -LiteralPath $feedTmp -Algorithm SHA256).Hash.ToLowerInvariant()
+        if (-not $want -or $got -ne $want) {
+            Log "Self-update: $($best.text) on the release feed NOT installed - its SHA-256 is $got, the published SHA-256 is $(if ($want) { $want } else { 'missing' })"
+            return
+        }
+        Copy-Item $feedTmp $self -Force
+        Log "Self-update: $($best.text) installed from the release feed, SHA-256 matched (was $(if ($mine) { $mine.text } else { 'unknown' })) - restarting the task into it"
+        Restart-WorkerTask
     } catch {
         Log "Self-update check failed: $($_.Exception.Message)"
     } finally {
-        Remove-Item $feedTmp, $s3Tmp -Force -ErrorAction SilentlyContinue
+        Remove-Item $feedTmp, $shaTmp -Force -ErrorAction SilentlyContinue
     }
 }
 Update-Self

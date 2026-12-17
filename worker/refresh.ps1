@@ -1,13 +1,14 @@
-# Smart Drone worker refresh: pull the newest worker script — from the public release feed
-# first (no credentials needed; CI republishes it there on every build), falling back to S3 —
-# clear anything wedged, start ONE fresh worker, show the log tail.
-# No secrets in this file — the S3 parts only work on the box that already holds config.json.
+# Smart Drone worker refresh: pull the newest worker script from the public release feed (no
+# credentials needed; CI republishes it there on every build, with its SHA-256 beside it) and
+# install it only when its SHA-256 matches the published one, then clear anything wedged, start
+# ONE fresh worker and show the log tail. The feed is the only source; nothing is read from or
+# written to S3. No secrets in this file.
 #
 # Canonical one-liner (this same file lives as a raw file on the releases repo — NOT a release
 # asset; a rolling release hijacked the app's update feed):
 #   irm https://raw.githubusercontent.com/bobby500/smart-drone-releases/main/worker/refresh.ps1 | iex
-# (The old s3://smartdrone-maps…/tiles/setup/refresh.ps1 copy keeps working but no longer
-#  updates itself — prefer the raw URL.)
+# (The old s3://smartdrone-maps…/tiles/setup/refresh.ps1 copy is not kept current and does not
+#  check the SHA-256 — use the raw URL.)
 #
 # It will NOT kill a job that is still working. The whole point of this script is to unstick a
 # machine, and it used to do that by force-killing RealityScan on sight — which twice destroyed
@@ -38,29 +39,35 @@ function Ensure-KeepAlive {
     }
 }
 
-$c = Get-Content C:\SmartDroneWorker\config.json -Raw | ConvertFrom-Json
-$env:AWS_ACCESS_KEY_ID = $c.accessKeyId
-$env:AWS_SECRET_ACCESS_KEY = $c.secretAccessKey
-$env:AWS_DEFAULT_REGION = $c.region
-
-# Feed first (credential-free, always the newest merged code), S3 as fallback.
+# The script and its published SHA-256 are both fetched to a temporary folder; the script replaces
+# the installed one only when its SHA-256 matches. Otherwise the installed script stays as it is
+# and the rest of the refresh carries on with it.
+$installed = 'C:\SmartDroneWorker\smartdrone-worker.ps1'
 $feed = 'https://raw.githubusercontent.com/bobby500/smart-drone-releases/main/worker/smartdrone-worker.ps1'
-$got = $null
+$tmp = Join-Path $env:TEMP ('smartdrone-worker-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+$newScript = Join-Path $tmp 'smartdrone-worker.ps1'
+$newSha = Join-Path $tmp 'smartdrone-worker.ps1.sha256'
 try {
-    Invoke-WebRequest $feed -OutFile C:\SmartDroneWorker\smartdrone-worker.ps1 -UseBasicParsing -TimeoutSec 60
-    $got = 'release feed'
+    Invoke-WebRequest $feed -OutFile $newScript -UseBasicParsing -TimeoutSec 60
+    Invoke-WebRequest ($feed + '.sha256') -OutFile $newSha -UseBasicParsing -TimeoutSec 60
+    $m = [regex]::Match((Get-Content -LiteralPath $newSha -Raw), '(?<![0-9A-Fa-f])[0-9A-Fa-f]{64}(?![0-9A-Fa-f])')
+    $want = if ($m.Success) { $m.Value.ToLowerInvariant() } else { $null }
+    $got = (Get-FileHash -LiteralPath $newScript -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($want -and $got -eq $want) {
+        Copy-Item $newScript $installed -Force
+        Write-Host "Installed the worker script from the release feed (SHA-256 $got matches the published one)" -ForegroundColor Green
+    } else {
+        Write-Host "The release feed's worker script was NOT installed: its SHA-256 is $got, the published SHA-256 is $(if ($want) { $want } else { 'missing' }). Keeping the installed script." -ForegroundColor Yellow
+    }
 } catch {
-    Write-Host "Release feed unreachable ($($_.Exception.Message)) - falling back to S3" -ForegroundColor Yellow
-    aws s3 cp "s3://$($c.bucket)/worker/smartdrone-worker.ps1" C:\SmartDroneWorker\smartdrone-worker.ps1
-    $got = 'S3'
+    Write-Host "Could not download the worker script and its SHA-256 from the release feed ($($_.Exception.Message)) - keeping the installed script" -ForegroundColor Yellow
+} finally {
+    Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }
-$version = (Select-String -Path C:\SmartDroneWorker\smartdrone-worker.ps1 -Pattern "ScriptVersion = '([^']+)'" |
+$version = (Select-String -Path $installed -Pattern "ScriptVersion = '([^']+)'" |
     Select-Object -First 1).Matches.Groups[1].Value
-Write-Host "Downloaded worker script $version (from $got)" -ForegroundColor Green
-# Heal the S3 slot so the worker's own fallback source serves the same version.
-if ($got -eq 'release feed') {
-    aws s3 cp C:\SmartDroneWorker\smartdrone-worker.ps1 "s3://$($c.bucket)/worker/smartdrone-worker.ps1" --only-show-errors
-}
+Write-Host "Installed worker script: $version" -ForegroundColor Green
 
 # Safe to do whether or not a job is running - it only changes when the task fires.
 Ensure-KeepAlive
@@ -91,7 +98,7 @@ if ($busy) {
     Write-Host "  last file written: $($busy.FullName)"
     Write-Host "  at: $($busy.LastWriteTime)"
     Write-Host ''
-    Write-Host "The new script ($version) is installed and the worker will switch to it as soon as"
+    Write-Host "The installed script ($version) is what the worker runs from its next start, as soon as"
     Write-Host 'this job finishes. Nothing has been killed.'
     Write-Host ''
     $answer = Read-Host 'Kill the job and restart the worker anyway? Type YES to force'
