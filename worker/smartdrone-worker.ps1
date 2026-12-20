@@ -13,11 +13,12 @@
 #   jobs/<id>/results/*       worker: ortho.tif, dsm.tif, dem.tif (+model.glb), job-report.json
 #                             (per-stage timings/args), worker + RealityScan CLI logs
 #   jobs/<id>/cancel.json     app: cancellation request
+#   control/queue-order.json  licence portal: the owner's order for the queue (Get-NextJob)
 #
 # Config: C:\SmartDroneWorker\config.json (written by install-worker.ps1).
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '2026-12-17.112'  # logged at startup — proves which script revision is running
+$ScriptVersion = '2026-12-20.113'  # logged at startup — proves which script revision is running
 $ConfigDir = 'C:\SmartDroneWorker'
 $Config = Get-Content (Join-Path $ConfigDir 'config.json') -Raw | ConvertFrom-Json
 $LogFile = Join-Path $ConfigDir 'worker.log'
@@ -587,11 +588,89 @@ function Test-Cancelled($JobId) {
     return ((Invoke-AwsQuiet s3api head-object --bucket $Bucket --key "jobs/$JobId/cancel.json") -eq 0)
 }
 
-# Claim the oldest queued job. Returns the job id or $null.
+# THE OWNER'S ORDER FOR THE QUEUE. The licence portal's GPU page saves it as
+# control/queue-order.json: { order: [jobIds], at, by: 'owner' }. The jobs it names are claimed
+# first, in that order, and the rest oldest first; a file that is missing, cannot be read or is not
+# that shape leaves the queue oldest first. The same rule as claimOrder in proxy/reaper.js, which the
+# page shows the queue in.
+
+# The job ids in the text of a queue-order file, or nothing when it is not one: it must be a JSON
+# object whose order is a list. Of its first 500 entries, the strings that are job ids are kept,
+# each once. Pure: worker/tests/queue-order.tests.ps1 drives it.
+function Get-QueueOrderIds($Json) {
+    $ids = New-Object System.Collections.Generic.List[string]
+    $text = "$Json".Trim()
+    if (-not $text.StartsWith('{')) { return }
+    $doc = $null
+    try { $doc = $text | ConvertFrom-Json -ErrorAction Stop } catch { return }
+    if (-not ($doc -is [System.Management.Automation.PSCustomObject])) { return }
+    $order = $doc.order
+    if (-not ($order -is [array])) { return }
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+    $n = 0
+    foreach ($v in $order) {
+        if ($n -ge 500) { break }
+        $n++
+        if (-not ($v -is [string])) { continue }
+        if ($v -cnotmatch '^[A-Za-z0-9_.-]{4,80}\z') { continue }
+        if ($seen.Add($v)) { $ids.Add($v) }
+    }
+    return $ids.ToArray()
+}
+
+# The queue listing ($Items: objects with k = queue/<id>.json and t = LastModified) in the order
+# the jobs are claimed: the ids in $Order first, in that order, then the rest oldest first (by t,
+# then by key). Pure: worker/tests/queue-order.tests.ps1 drives it.
+function Get-QueueClaimOrder($Items, $Order) {
+    $sorted = @(@($Items) | Where-Object { $null -ne $_ -and $_.k } | Sort-Object t, k)
+    $want = @($Order | Where-Object { $_ })
+    if ($want.Count -eq 0) { return $sorted }
+    $byId = New-Object 'System.Collections.Generic.Dictionary[string,object]'
+    foreach ($it in $sorted) {
+        $id = [IO.Path]::GetFileNameWithoutExtension("$($it.k)")
+        if (-not $byId.ContainsKey($id)) { $byId[$id] = $it }
+    }
+    $out = New-Object System.Collections.Generic.List[object]
+    $taken = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($w in $want) {
+        $s = "$w"
+        if ($byId.ContainsKey($s) -and $taken.Add($s)) { $out.Add($byId[$s]) }
+    }
+    foreach ($it in $sorted) {
+        if (-not $taken.Contains([IO.Path]::GetFileNameWithoutExtension("$($it.k)"))) { $out.Add($it) }
+    }
+    return $out.ToArray()
+}
+
+# The owner's order from the bucket, best effort: nothing when there is none or it cannot be read.
+# A change of order is logged once.
+$script:QueueOrderSaid = ''
+function Read-QueueOrder {
+    $tmp = Join-Path $TempDir 'sd-queue-order.json'
+    try {
+        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+        $rc = Invoke-AwsQuiet s3 cp "s3://$Bucket/control/queue-order.json" $tmp --no-progress
+        $ids = @()
+        if ($rc -eq 0 -and (Test-Path $tmp)) { $ids = @(Get-QueueOrderIds (Get-Content $tmp -Raw)) }
+        $said = $ids -join ' '
+        if ($said -ne $script:QueueOrderSaid) {
+            $script:QueueOrderSaid = $said
+            if ($ids.Count) { Log "Queue order from the owner: $($ids.Count) job(s) first ($said)" } else { Log 'Queue order: oldest first' }
+        }
+        return $ids
+    } catch {
+        return
+    } finally {
+        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Claim the next queued job: the owner's order first, then the oldest. Returns the job id or $null.
 function Get-NextJob {
     $raw = aws s3api list-objects-v2 --bucket $Bucket --prefix 'queue/' --query 'Contents[].{k:Key,t:LastModified}' --output json 2>$null
     if (-not $raw -or $raw -eq 'null') { return $null }
-    $items = $raw | ConvertFrom-Json | Sort-Object t
+    $order = @(Read-QueueOrder)
+    $items = @(Get-QueueClaimOrder ($raw | ConvertFrom-Json) $order)
     foreach ($item in $items) {
         $id = [IO.Path]::GetFileNameWithoutExtension($item.k)
         # A job cancelled between being queued and being claimed. The app removes the queue
