@@ -18,7 +18,7 @@
 # Config: C:\SmartDroneWorker\config.json (written by install-worker.ps1).
 
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '2026-12-20.113'  # logged at startup — proves which script revision is running
+$ScriptVersion = '2026-12-21.114'  # logged at startup — proves which script revision is running
 $ConfigDir = 'C:\SmartDroneWorker'
 $Config = Get-Content (Join-Path $ConfigDir 'config.json') -Raw | ConvertFrom-Json
 $LogFile = Join-Path $ConfigDir 'worker.log'
@@ -769,6 +769,46 @@ function Get-OrthoSetArgs {
 #
 # The CRS must be set BEFORE exporting, or the box comes back in geocentric coordinates and its
 # rotation means something entirely different.
+#
+# A job with a processing area (the app's outline of the ground the photos see clearly) also has
+# the squared box cut down to that outline's extent plus a 10 m margin, so the mesh, the texture,
+# the ortho and the DSM are built over the ground worth having and not the blurred outer band. The
+# box only ever shrinks, its height range is left alone, and a box that cannot be read is left as
+# it was.
+function Fit-RegionToArea($Xml, $Coverage, $MarginM = 10.0) {
+    if (-not $Coverage -or -not @($Coverage.area).Count) { return $null }
+    if ([int]$Coverage.epsg -ne 2193) { return $null }
+    $crs = if ($Config -and $Config.orthoCrs) { "$($Config.orthoCrs)" } else { 'epsg:2193' }
+    if ($crs -notmatch '(?i)^epsg:2193$') { return $null }
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $region = $Xml.ReconstructionRegion
+    if (-not $region) { return $null }
+    $whd = "$($region.widthHeightDepth)".Trim() -split '\s+'
+    $ctr = "$($region.CentreEuclid.centre)".Trim() -split '\s+'
+    if ($whd.Count -lt 3 -or $ctr.Count -lt 3) { return $null }
+    $w = 0.0; $h = 0.0; $cx = 0.0; $cy = 0.0
+    $float = [Globalization.NumberStyles]::Float
+    if (-not ([double]::TryParse($whd[0], $float, $inv, [ref]$w) -and [double]::TryParse($whd[1], $float, $inv, [ref]$h) -and
+              [double]::TryParse($ctr[0], $float, $inv, [ref]$cx) -and [double]::TryParse($ctr[1], $float, $inv, [ref]$cy))) { return $null }
+    if (-not ($w -gt 0 -and $h -gt 0)) { return $null }
+    $xs = @(); $ys = @()
+    foreach ($ring in @($Coverage.area)) { foreach ($p in @($ring)) { $xs += [double]$p[0]; $ys += [double]$p[1] } }
+    $ax0 = ($xs | Measure-Object -Minimum).Minimum - $MarginM; $ax1 = ($xs | Measure-Object -Maximum).Maximum + $MarginM
+    $ay0 = ($ys | Measure-Object -Minimum).Minimum - $MarginM; $ay1 = ($ys | Measure-Object -Maximum).Maximum + $MarginM
+    $x0 = [Math]::Max($cx - $w / 2, $ax0); $x1 = [Math]::Min($cx + $w / 2, $ax1)
+    $y0 = [Math]::Max($cy - $h / 2, $ay0); $y1 = [Math]::Min($cy + $h / 2, $ay1)
+    if (($x1 - $x0) -lt 10 -or ($y1 - $y0) -lt 10) { return $null }
+    $nw = $x1 - $x0; $nh = $y1 - $y0
+    if (($nw * $nh) -gt 0.99 * ($w * $h)) { return $null }
+    $region.widthHeightDepth = ($nw.ToString('R', $inv) + ' ' + $nh.ToString('R', $inv) + ' ' + $whd[2])
+    $region.CentreEuclid.centre = ((($x0 + $x1) / 2).ToString('R', $inv) + ' ' + (($y0 + $y1) / 2).ToString('R', $inv) + ' ' + $ctr[2])
+    return @{
+        before = "$([Math]::Round($w, 1)) x $([Math]::Round($h, 1)) m"
+        after = "$([Math]::Round($nw, 1)) x $([Math]::Round($nh, 1)) m"
+        keptPct = [Math]::Round(100.0 * ($nw * $nh) / ($w * $h))
+    }
+}
+
 function Square-ReconstructionRegion($JobId, $Proj) {
     $exe = Find-RealityScan
     $box = Join-Path (Split-Path $Proj) 'region.rsbox'
@@ -792,8 +832,14 @@ function Square-ReconstructionRegion($JobId, $Proj) {
         $before = "$node"
         if (-not $node) { Log "Job ${JobId}: .rsbox has no yawPitchRoll - leaving the region alone"; return $false }
         $x.ReconstructionRegion.yawPitchRoll = '0 0 0'
+        $fitted = $null
+        try { $fitted = Fit-RegionToArea $x $script:Coverage } catch { $fitted = $null }
         $x.Save($box)
         Log "Job ${JobId}: region rotation [$before] -> [0 0 0]"
+        if ($fitted) {
+            Log "Job ${JobId}: mapping area fitted to the processing area: $($fitted.before) -> $($fitted.after) ($($fitted.keptPct)% of the box)"
+            Add-Report 'region-fitted' $fitted
+        }
 
         $rc2 = Invoke-ToolWithBeat $JobId 'squaring' 'Applying the squared mapping area...' $exe `
             (@('-headless', '-load', $Proj) + $crsArgs + @('-setReconstructionRegion', $box, '-save', $Proj, '-quit')) 0.6 10 12
@@ -3129,7 +3175,23 @@ function Read-Coverage($Manifest) {
         if ($pts.Count -lt 2 -or -not ($w -gt 0) -or -not ($h -gt 0)) { return $null }
         $epsg = 2193
         if ($c.epsg) { $epsg = [int]$c.epsg }
-        return @{ points = $pts; widthPx = $w; heightPx = $h; photoGsdM = $g; epsg = $epsg }
+        # The processing area from the app's outputs screen: outlines of the ground the photos see
+        # clearly, each a ring of @(x, y) in the same EPSG. Rings with fewer than three usable
+        # points are dropped.
+        $area = @()
+        if ($c.area -and $c.area.rings) {
+            foreach ($ring in @($c.area.rings)) {
+                $rp = @()
+                foreach ($p in @($ring)) {
+                    $x = 0.0; $y = 0.0
+                    if (@($p).Count -ge 2 -and
+                        [double]::TryParse("$(@($p)[0])", $float, $inv, [ref]$x) -and
+                        [double]::TryParse("$(@($p)[1])", $float, $inv, [ref]$y)) { $rp += , @($x, $y) }
+                }
+                if ($rp.Count -ge 3) { $area += , $rp }
+            }
+        }
+        return @{ points = $pts; widthPx = $w; heightPx = $h; photoGsdM = $g; epsg = $epsg; area = $area }
     } catch { return $null }
 }
 
@@ -3262,6 +3324,32 @@ function Get-TrimPlan($Ring, $Grid) {
     }
 }
 
+# Where several outlines land on a raster's grid, as Get-TrimPlan does for one: the extent that
+# covers every outline's part inside the raster, and the ground they keep between them. $null when
+# none of them overlaps it.
+function Get-TrimPlanRings($Rings, $Grid) {
+    $plans = @()
+    foreach ($r in @($Rings)) {
+        $p = Get-TrimPlan $r $Grid
+        if ($p) { $plans += $p }
+    }
+    if (-not $plans.Count) { return $null }
+    if ($plans.Count -eq 1) { return $plans[0] }
+    $xr = [double]$plans[0].tr[0]; $yr = [double]$plans[0].tr[1]
+    $minX = ($plans | ForEach-Object { [double]$_.te[0] } | Measure-Object -Minimum).Minimum
+    $minY = ($plans | ForEach-Object { [double]$_.te[1] } | Measure-Object -Minimum).Minimum
+    $maxX = ($plans | ForEach-Object { [double]$_.te[2] } | Measure-Object -Maximum).Maximum
+    $maxY = ($plans | ForEach-Object { [double]$_.te[3] } | Measure-Object -Maximum).Maximum
+    $kept = ($plans | ForEach-Object { [double]$_.keptHa } | Measure-Object -Sum).Sum
+    return @{
+        te = @($minX, $minY, $maxX, $maxY)
+        tr = $plans[0].tr
+        widthPx = [long][Math]::Round(($maxX - $minX) / $xr); heightPx = [long][Math]::Round(($maxY - $minY) / $yr)
+        keptHa = $kept
+        rectangleHa = $plans[0].rectangleHa
+    }
+}
+
 # The cutline for this job: the coverage outline grown by a photo's full ground diagonal (pixel size
 # x sqrt(width^2 + height^2), on the largest photo in the folder, which is the size the manifest
 # carries), and never by less than 30 m, written as GeoJSON in the outline's EPSG. The pixel size is
@@ -3273,6 +3361,25 @@ function Write-CoverageCutline($JobId, $OutDir) {
     if ($script:CoverageCut -eq $false) { return $null }
     $cov = $script:Coverage
     if (-not $cov) { return $null }
+    # A processing area from the app is the cutline as it stands: the ground the photos see
+    # clearly, already outlined, so it is not grown.
+    if (@($cov.area).Count) {
+        $inv = [Globalization.CultureInfo]::InvariantCulture
+        $polys = @(foreach ($ring in @($cov.area)) {
+            '[[' + ((@($ring) + @(, @($ring)[0]) | ForEach-Object {
+                '[' + [Math]::Round([double]$_[0], 3).ToString('R', $inv) + ',' + [Math]::Round([double]$_[1], 3).ToString('R', $inv) + ']'
+            }) -join ',') + ']]'
+        })
+        $path = Join-Path $OutDir 'coverage-cutline.geojson'
+        $json = '{"type":"FeatureCollection","crs":{"type":"name","properties":{"name":"urn:ogc:def:crs:EPSG::' + [int]$cov.epsg + '"}},' +
+                '"features":[{"type":"Feature","properties":{},"geometry":{"type":"MultiPolygon","coordinates":[' + ($polys -join ',') + ']}}]}'
+        [IO.File]::WriteAllText($path, $json)
+        $ha = 0.0
+        foreach ($ring in @($cov.area)) { $ha += (Get-RingArea $ring) / 1e4 }
+        Log "Job ${JobId}: cutting to the processing area from the app - $(@($cov.area).Count) outline(s), $([Math]::Round($ha, 1)) ha"
+        $script:CoverageCut = @{ path = $path; ring = $null; rings = @($cov.area); growM = 0.0; diagonalM = 0.0; gsdM = 0.0; from = 'processing area' }
+        return $script:CoverageCut
+    }
     $gsd = 0.0; $from = ''
     if ($cov.photoGsdM -ge 0.002 -and $cov.photoGsdM -le 0.5) { $gsd = [double]$cov.photoGsdM; $from = 'flight check' }
     else {
@@ -3321,13 +3428,20 @@ function Invoke-CoverageTrim($JobId, $OutDir, $Name, $Src, $Dst, $Epsg, $Tr, $St
         return $null
     }
     $grid = Get-RasterGrid $Src $O4w $TempDir
-    $plan = if ($grid) { Get-TrimPlan $cut.ring $grid } else { $null }
+    $plan = if (-not $grid) { $null } elseif ($cut.rings) { Get-TrimPlanRings $cut.rings $grid } else { Get-TrimPlan $cut.ring $grid }
     if (-not $plan) {
         Log "Job ${JobId}: the coverage outline could not be placed on $Name (unreadable, rotated or not overlapping) - keeping the whole rectangle"
         return $null
     }
     $pct = if ($plan.rectangleHa -gt 0) { [Math]::Round(100.0 * $plan.keptHa / $plan.rectangleHa) } else { 0 }
-    if (-not ($plan.rectangleHa -gt 0) -or ($plan.keptHa / $plan.rectangleHa) -lt 0.5) {
+    # A processing area may rightly keep a small share of the rectangle (a corridor flown on the
+    # diagonal); only one that keeps almost nothing is suspect.
+    if ($cut.rings) {
+        if (-not ($plan.rectangleHa -gt 0) -or ($plan.keptHa / $plan.rectangleHa) -lt 0.02) {
+            Log "Job ${JobId}: the processing area keeps only $([Math]::Round($plan.keptHa, 1)) ha of the $([Math]::Round($plan.rectangleHa, 1)) ha of $Name ($pct%) - keeping the whole rectangle"
+            return $null
+        }
+    } elseif (-not ($plan.rectangleHa -gt 0) -or ($plan.keptHa / $plan.rectangleHa) -lt 0.5) {
         Log "Job ${JobId}: trimming $Name would keep only $([Math]::Round($plan.keptHa, 1)) ha of the $([Math]::Round($plan.rectangleHa, 1)) ha rectangle ($pct%) with the outline grown $([Math]::Round($cut.growM, 1)) m - less than half, so the outline is suspect; keeping the whole rectangle"
         return $null
     }
@@ -3363,6 +3477,7 @@ function Invoke-CoverageTrim($JobId, $OutDir, $Name, $Src, $Dst, $Epsg, $Tr, $St
         keptPct = $pct; widthPx = $plan.widthPx; heightPx = $plan.heightPx
         marginM = [Math]::Round($cut.growM, 2); photoDiagonalM = [Math]::Round($cut.diagonalM, 2)
         pixelCm = [Math]::Round($cut.gsdM * 100, 3); pixelFrom = $cut.from
+        outline = $(if ($cut.rings) { 'processing area' } else { 'grown photo outline' })
         fill = $(if ($fill.Count) { $fill[0] } else { 'source alpha' })
     }
     return 0
